@@ -1,6 +1,8 @@
 installed/
 .local/
 work/
+outputs/v1_1/runs/
+outputs/v1_1/latest.json
 **/__pycache__/
 .DS_Store
 *.pyc

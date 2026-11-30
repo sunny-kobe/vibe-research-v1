@@ -23,7 +23,7 @@
 <body>
 <main>
   <h1>Vibe-Research V1.1</h1>
-  <p>只读本地体检面板。数据来自原版注册表端点和 V1.1 扩展报告，所有缺口保留原样。</p>
+  <p id="meta">只读本地体检面板。数据来自同一次 V1.1.1 审计运行，所有缺口保留原样。</p>
   <section class="grid" id="cards"></section>
   <section class="card"><h2>ETF 回测</h2><div id="backtests" class="muted">读取中</div></section>
   <section class="card"><h2>S1–S4 Shadow Mode</h2><div id="shadow" class="muted">读取中</div></section>
@@ -32,12 +32,13 @@
 <script>
 const get = (path) => fetch(path).then(r => r.json());
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-Promise.all([
-  get('../outputs/v1_1/summary.json'),
-  get('../outputs/v1_1/backtests-matrix.json'),
-  get('../outputs/v1_1/shadow-report.json'),
-  get('../outputs/v1_1/reference-risk.json')
-]).then(([summary, backtests, shadow, risk]) => {
+get('../outputs/v1_1/latest.json').then(latest => get('../outputs/v1_1/' + latest.summary_path).then(summary => Promise.all([
+  Promise.resolve(summary),
+  get('../outputs/v1_1/' + summary.backtests.path),
+  get('../outputs/v1_1/' + summary.shadow.path),
+  get('../outputs/v1_1/' + summary.risk.path)
+]))).then(([summary, backtests, shadow, risk]) => {
+  document.querySelector('#meta').textContent = `运行 ${summary.run_id} · 报告生成 ${summary.generated_at} · 数据查询至 ${summary.data_query_time || 'UNKNOWN'}`;
   document.querySelector('#cards').innerHTML = [
     ['总体状态', summary.status], ['数据质量', `${summary.quality.count} 个端点`],
     ['回测矩阵', `${backtests.results.filter(x => x.status === 'PASS').length} PASS / ${backtests.results.filter(x => x.status === 'NOT_VERIFIED').length} 未验证`],

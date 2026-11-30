@@ -23,6 +23,15 @@ from backtest.risk_xray import compute_risk_xray  # noqa: E402
 REFERENCE = {"VOO": 0.35, "QQQM": 0.35, "NVDA": 0.15, "GOOGL": 0.15}
 
 
+def aggregate_risk_status(direct: str, lookthrough: str, overlap: str, currency: str) -> str:
+    statuses = {direct, lookthrough, overlap, currency}
+    if "FAIL" in statuses:
+        return "FAIL"
+    if statuses - {"PASS"}:
+        return "PARTIAL"
+    return "PASS"
+
+
 def run_reference(weights: dict[str, float] | None = None, out_root: Path | None = None) -> dict:
     weights = weights or REFERENCE
     out_root = Path(out_root or ROOT / "work" / "v1_1_risk")
@@ -41,18 +50,23 @@ def run_reference(weights: dict[str, float] | None = None, out_root: Path | None
     else:
         usable = {k: v for k, v in weights.items() if k in panel.columns}
         xray = compute_risk_xray(panel, usable, min_history=30)
+        direct_status = "PASS" if not gaps else "PARTIAL"
+        lookthrough_status = "NOT_VERIFIED"
+        overlap_status = "NOT_VERIFIED"
+        currency_status = "PARTIAL"
         result = {
-            "status": "PARTIAL" if gaps else "PASS",
+            "status": aggregate_risk_status(direct_status, lookthrough_status, overlap_status, currency_status),
+            "direct_risk_status": direct_status,
             "reference_portfolio": "计划参考组合，非用户实际持仓",
             "weights": usable,
             "risk_xray": xray,
             "gaps": gaps,
             "lookthrough": {
-                "status": "NOT_VERIFIED",
+                "status": lookthrough_status,
                 "detail": "当前注册表没有 VOO / QQQM ETF 历史持仓权重端点，不能把 NVDA、GOOGL 在 ETF 内的真实权重叠加进来",
             },
-            "etf_overlap": {"status": "NOT_VERIFIED", "detail": "缺少同一披露日的 ETF 成分权重数据"},
-            "currency": {"status": "PARTIAL", "detail": "所有美股标的以 USD 价格序列计算，未接入多账户和汇率账本"},
+            "etf_overlap": {"status": overlap_status, "detail": "缺少同一披露日的 ETF 成分权重数据"},
+            "currency": {"status": currency_status, "detail": "所有美股标的以 USD 价格序列计算，未接入多账户和汇率账本"},
             "provenance": {k: vars(v) for k, v in loader.provenance.items()},
             "limitations": ["不代表实际持仓", "未做 ETF 底层穿透", "Yahoo OHLC 不含现金分红总回报"],
         }

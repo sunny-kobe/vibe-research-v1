@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -17,7 +18,7 @@ OUT = ROOT / "outputs" / "v1_1"
 WORK = ROOT / "work" / "v1_1"
 
 
-def run_quality() -> dict:
+def run_quality(run_root: Path) -> dict:
     specs = [
         ("tx_quote", "sz159915", {}), ("tx_quote", "sz159819", {}),
         ("tx_quote", "sh512480", {}), ("tx_quote", "sh563360", {}),
@@ -27,24 +28,31 @@ def run_quality() -> dict:
         ("sec_filings", "NVDA", {"limit": 20}),
         ("sec_xbrl_facts", "NVDA", {"last_n": 8}),
     ]
-    results = [fetch_endpoint(ep, symbol, args, WORK / "quality" / f"{ep}-{symbol}") for ep, symbol, args in specs]
-    write_quality_report(OUT / "data-quality.json", results, {"scope": "V1.1 required reference securities", "source_policy": "original registry endpoints"})
-    return {"results": results}
+    results = [fetch_endpoint(ep, symbol, args, run_root / "quality" / f"{ep}-{symbol}") for ep, symbol, args in specs]
+    path = run_root / "data-quality.json"
+    write_quality_report(path, results, {"scope": "V1.1.1 required reference securities", "source_policy": "original registry endpoints"})
+    return {"results": results, "path": path}
 
 
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
-    quality = run_quality()
-    backtests = run_matrix(["563360", "159915", "512480", "159819", "515880", "VOO", "QQQM"], ["buy_hold", "monthly_dca", "staged", "ma200", "valuation_percentile", "valuation_trend"], WORK / "backtests2")
-    shadow = run_shadow(out_root=WORK / "shadow")
-    risk = run_reference(out_root=WORK / "risk")
+    run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+    run_root = OUT / "runs" / run_id
+    run_root.mkdir(parents=True, exist_ok=True)
+    quality = run_quality(run_root)
+    backtests = run_matrix(["563360", "159915", "512480", "159819", "515880", "VOO", "QQQM"], ["buy_hold", "monthly_dca", "staged", "prefunded", "ma200", "valuation_percentile", "valuation_trend"], run_root / "backtests")
+    shadow = run_shadow(out_root=run_root / "shadow")
+    risk = run_reference(out_root=run_root / "risk")
+    rel = lambda p: str(Path(p).relative_to(OUT))
     summary = {
+        "run_id": run_id,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "status": "PARTIAL",
-        "quality": {"count": len(quality["results"]), "path": str(OUT / "data-quality.json")},
-        "backtests": {"count": len(backtests["results"]), "path": str(WORK / "backtests2" / "matrix.json")},
-        "shadow": {"count": len(shadow["results"]), "path": str(WORK / "shadow" / "shadow-report.json")},
-        "risk": {"path": str(WORK / "risk" / "reference-risk.json"), "status": risk.get("status")},
+        "data_query_time": max((str(r.get("envelope", {}).get("fetched_at", "")) for r in quality["results"]), default=None),
+        "quality": {"count": len(quality["results"]), "path": rel(quality["path"])},
+        "backtests": {"count": len(backtests["results"]), "path": rel(run_root / "backtests" / "matrix.json")},
+        "shadow": {"count": len(shadow["results"]), "path": rel(run_root / "shadow" / "shadow-report.json")},
+        "risk": {"path": rel(run_root / "risk" / "reference-risk.json"), "status": risk.get("status")},
         "limits": [
             "ETF 历史估值分位与估值+趋势策略没有真实数据端点",
             "ETF 成分权重与历史成分变化没有真实数据端点",
@@ -52,7 +60,9 @@ def main() -> None:
             "S1-S4 当前只运行 Shadow Mode，未创建通知任务",
         ],
     }
-    (OUT / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    summary_path = run_root / "summary.json"
+    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (OUT / "latest.json").write_text(json.dumps({"run_id": run_id, "summary_path": rel(summary_path), "generated_at": summary["generated_at"]}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 

@@ -12,9 +12,10 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
 from pathlib import Path
 from typing import Any, Iterable
+from zoneinfo import ZoneInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,13 +34,18 @@ class QualityRecord:
     currency: str | None
     unit: str | None
     source: str | None
+    raw_quote_time: str | None
     quote_time: str | None
     fetched_at: str | None
+    latency_seconds: float | None
     timezone: str | None
     market_session: str
     frequency: str | None
     adjustment: str | None
     freshness: str
+    endpoint_status: str
+    field_status: str
+    # Backward-compatible alias used by the V1.1 report shape.
     validation_status: str
     raw_data_reference: str | None
     validation_messages: list[str]
@@ -49,12 +55,85 @@ def _tz(market: str) -> str:
     return {"CN": "Asia/Shanghai", "US": "America/New_York", "HK": "Asia/Hong_Kong"}.get(market, "unknown")
 
 
-def _instrument_type(symbol: str, endpoint: str) -> str:
-    if "kline" in endpoint:
-        return "etf_or_equity_price_series"
-    if "quote" in endpoint:
-        return "etf_or_equity_quote"
-    return "public_security_data"
+def _bare_symbol(symbol: str) -> str:
+    value = str(symbol or "").upper().replace("SH", "", 1) if str(symbol or "").upper().startswith("SH") else str(symbol or "").upper()
+    value = value.replace("SZ", "", 1) if value.startswith("SZ") else value
+    return value.split(".", 1)[0]
+
+
+def _instrument_type(symbol: str, endpoint: str, note: str = "") -> str:
+    raw = _bare_symbol(symbol)
+    text = f"{note} {symbol}".lower()
+    if raw.startswith(("110", "111", "113", "118", "123", "127", "128")):
+        return "convertible_bond"
+    if raw.startswith(("000", "399")) and (raw.startswith("399") or "指数" in text or "index" in text):
+        return "index"
+    if raw.startswith(("15", "16", "50", "51", "52", "53", "56", "58")) or "etf" in text:
+        return "etf"
+    if raw.isdigit() and len(raw) == 6:
+        return "stock"
+    if any(x in text for x in ("etf", "exchange traded")):
+        return "etf"
+    if endpoint.startswith("index_") or "index" in endpoint:
+        return "index"
+    return "public_security"
+
+
+def _endpoint_status(status: str) -> str:
+    return {"ok": "PASS", "partial": "PARTIAL", "failed": "FAIL"}.get(status, "UNKNOWN")
+
+
+def parse_quote_time(raw: Any, market: str) -> tuple[str | None, str | None]:
+    """Return raw timestamp and an ISO-8601 timestamp with market timezone."""
+    if raw is None:
+        return None, None
+    value = str(raw).strip()
+    if not value:
+        return None, None
+    zone_name = _tz(market)
+    if zone_name == "unknown":
+        return value, None
+    zone = ZoneInfo(zone_name)
+    try:
+        if value.isdigit() and len(value) == 14:
+            parsed = datetime.strptime(value, "%Y%m%d%H%M%S").replace(tzinfo=zone)
+        elif value.isdigit() and len(value) == 8:
+            return value, None
+        else:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=zone)
+            else:
+                parsed = parsed.astimezone(zone)
+        return value, parsed.isoformat()
+    except ValueError:
+        return value, None
+
+
+def _session(quote_time: str | None, market: str, fallback: str | None = None) -> str:
+    if quote_time is None:
+        return str(fallback or "UNKNOWN").upper()
+    try:
+        local = datetime.fromisoformat(quote_time).timetz().replace(tzinfo=None)
+    except ValueError:
+        return "UNKNOWN"
+    if market == "CN":
+        if time(9, 30) <= local < time(11, 30) or time(13) <= local <= time(15):
+            return "IN_SESSION"
+        return "PRE_OPEN" if local < time(9, 30) else "CLOSED"
+    if market == "HK":
+        if time(9, 30) <= local < time(12) or time(13) <= local <= time(16):
+            return "IN_SESSION"
+        return "PRE_OPEN" if local < time(9, 30) else "CLOSED"
+    if market == "US":
+        if time(9, 30) <= local <= time(16):
+            return "IN_SESSION"
+        if time(4) <= local < time(9, 30):
+            return "PRE_MARKET"
+        if time(16) < local <= time(20):
+            return "AFTER_HOURS"
+        return "CLOSED"
+    return "UNKNOWN"
 
 
 def _freshness(quote_time: str | None, fetched_at: str | None) -> str:
@@ -64,7 +143,7 @@ def _freshness(quote_time: str | None, fetched_at: str | None) -> str:
         q = datetime.fromisoformat(quote_time.replace("Z", "+00:00"))
         f = datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
         if q.tzinfo is None:
-            return "DATE_ONLY"
+            return "UNKNOWN"
         age = (f - q).total_seconds()
         if age < 0:
             return "FAIL"
@@ -74,28 +153,42 @@ def _freshness(quote_time: str | None, fetched_at: str | None) -> str:
             return "RECENT"
         return "STALE"
     except ValueError:
-        return "DATE_ONLY" if len(quote_time) == 10 else "UNKNOWN"
+        return "UNKNOWN"
 
 
-def _validate(evidence: dict[str, Any], endpoint: str, fetched_at: str | None) -> tuple[str, list[str], str]:
+def _latency_seconds(quote_time: str | None, fetched_at: str | None) -> float | None:
+    if not quote_time or not fetched_at:
+        return None
+    try:
+        q = datetime.fromisoformat(quote_time.replace("Z", "+00:00"))
+        f = datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
+        if q.tzinfo is None:
+            return None
+        return round((f - q).total_seconds(), 3)
+    except ValueError:
+        return None
+
+
+def _validate(evidence: dict[str, Any], endpoint: str, fetched_at: str | None, market: str) -> tuple[str, list[str], str, str | None, str | None, float | None]:
     field = str(evidence.get("field", ""))
     value = evidence.get("value")
     messages: list[str] = []
     status = "PASS"
     if isinstance(value, (int, float)):
         if value != value or value in (float("inf"), float("-inf")):
-            return "FAIL", ["数值不是有限值"], "FAIL"
+            return "FAIL", ["数值不是有限值"], "FAIL", None, None, None
         if field in {"price", "kline_close_latest", "kline_open_qfq", "kline_close_qfq"} and value <= 0:
-            return "FAIL", ["价格为零或负数"], "FAIL"
+            return "FAIL", ["价格为零或负数"], "FAIL", None, None, None
         if field in {"pb", "pe_ttm", "market_cap"} and value == 0:
-            status = "PARTIAL"
+            status = "NOT_AVAILABLE"
             messages.append("零值按该端点语义视为缺失，不能当作真实估值")
-    quote_time = evidence.get("period") or evidence.get("as_of")
-    freshness = _freshness(str(quote_time) if quote_time else None, fetched_at)
+    raw_quote_time = evidence.get("quote_time") or (evidence.get("value") if field == "quote_time" else None)
+    raw_quote_time, quote_time = parse_quote_time(raw_quote_time, market)
+    freshness = _freshness(quote_time, fetched_at)
     if freshness == "FAIL":
         status = "FAIL"
         messages.append("行情时间晚于查询时间")
-    return status, messages, freshness
+    return status, messages, freshness, raw_quote_time, quote_time, _latency_seconds(quote_time, fetched_at)
 
 
 def envelope_records(envelope: dict[str, Any], endpoint: str) -> list[QualityRecord]:
@@ -106,27 +199,33 @@ def envelope_records(envelope: dict[str, Any], endpoint: str) -> list[QualityRec
         if not isinstance(evidence, dict):
             continue
         market = str(evidence.get("market", envelope.get("market", "")))
-        validation, messages, freshness = _validate(evidence, endpoint, fetched_at)
-        if status == "partial" and validation == "PASS":
-            validation = "PARTIAL"
-            messages.append("端点信封状态为 partial")
+        field_status, messages, freshness, raw_quote_time, quote_time, latency = _validate(evidence, endpoint, fetched_at, market)
+        endpoint_state = _endpoint_status(status)
+        note = str(evidence.get("note", ""))
+        fallback_session = None
+        if evidence.get("field") == "session_phase":
+            fallback_session = str(evidence.get("value"))
         out.append(QualityRecord(
             symbol=str(evidence.get("symbol", envelope.get("symbol", ""))),
             market=market,
-            instrument_type=_instrument_type(str(evidence.get("symbol", "")), endpoint),
+            instrument_type=_instrument_type(str(evidence.get("symbol", "")), endpoint, note),
             field=str(evidence.get("field", "")),
             value=evidence.get("value"),
             currency=evidence.get("currency"),
             unit=evidence.get("unit"),
             source=evidence.get("source") or envelope.get("primary_source"),
-            quote_time=str(evidence.get("period") or evidence.get("as_of") or "") or None,
+            raw_quote_time=raw_quote_time,
+            quote_time=quote_time,
             fetched_at=fetched_at,
+            latency_seconds=latency,
             timezone=_tz(market),
-            market_session="unknown_from_daily_endpoint",
+            market_session=_session(quote_time, market, fallback_session),
             frequency="1D" if "kline" in endpoint else "snapshot",
             adjustment=evidence.get("adjustment"),
             freshness=freshness,
-            validation_status=validation,
+            endpoint_status=endpoint_state,
+            field_status=field_status,
+            validation_status=field_status,
             raw_data_reference=evidence.get("raw_ref"),
             validation_messages=messages,
         ))
@@ -135,9 +234,11 @@ def envelope_records(envelope: dict[str, Any], endpoint: str) -> list[QualityRec
             symbol=str(envelope.get("symbol", "")), market=str(envelope.get("market", "")),
             instrument_type=_instrument_type(str(envelope.get("symbol", "")), endpoint),
             field="__endpoint__", value=None, currency=None, unit=None,
-            source=envelope.get("primary_source"), quote_time=None, fetched_at=fetched_at,
+            source=envelope.get("primary_source"), raw_quote_time=None, quote_time=None, fetched_at=fetched_at,
+            latency_seconds=None,
             timezone=_tz(str(envelope.get("market", ""))), market_session="unknown",
             frequency=None, adjustment=None, freshness="UNKNOWN",
+            endpoint_status=_endpoint_status(status), field_status="FAIL" if status == "failed" else "UNKNOWN",
             validation_status="FAIL" if status == "failed" else "UNKNOWN",
             raw_data_reference=None,
             validation_messages=[str(e.get("error", e)) for e in envelope.get("errors", [])] or ["没有证据"]
