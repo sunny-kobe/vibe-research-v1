@@ -1,0 +1,26 @@
+{
+  "generated_at": "2026-11-30T13:08:51.849103+00:00",
+  "status": "PARTIAL",
+  "quality": {
+    "count": 12,
+    "path": "outputs/v1_1/data-quality.json"
+  },
+  "backtests": {
+    "count": 42,
+    "path": "outputs/v1_1/backtests-matrix.json"
+  },
+  "shadow": {
+    "count": 6,
+    "path": "outputs/v1_1/shadow-report.json"
+  },
+  "risk": {
+    "path": "outputs/v1_1/reference-risk.json",
+    "status": "PASS"
+  },
+  "limits": [
+    "ETF 历史估值分位与估值+趋势策略没有真实数据端点",
+    "ETF 成分权重与历史成分变化没有真实数据端点",
+    "现金分红和现金收益未接入，回测为价格口径",
+    "S1-S4 当前只运行 Shadow Mode，未创建通知任务"
+  ]
+}

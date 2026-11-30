@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Vibe-Research V1.1</title>
+  <style>
+    body { margin: 0; background: #111315; color: #e8ecef; font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    main { max-width: 1180px; margin: 0 auto; padding: 28px; }
+    h1 { margin: 0 0 6px; font-size: 28px; }
+    p { color: #aab4ba; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin: 22px 0; }
+    .card { border: 1px solid #30373c; border-radius: 10px; padding: 16px; background: #191d20; }
+    .status { font-weight: 700; letter-spacing: .04em; }
+    .PASS { color: #73d39a; } .PARTIAL { color: #f4bf65; } .FAIL, .NOT_VERIFIED { color: #f08383; } .UNKNOWN { color: #aab4ba; }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 13px; }
+    th, td { border-bottom: 1px solid #30373c; padding: 8px 6px; text-align: left; vertical-align: top; }
+    th { color: #aab4ba; font-weight: 600; }
+    code { color: #b8d5ff; }
+    .muted { color: #859198; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Vibe-Research V1.1</h1>
+  <p>只读本地体检面板。数据来自原版注册表端点和 V1.1 扩展报告，所有缺口保留原样。</p>
+  <section class="grid" id="cards"></section>
+  <section class="card"><h2>ETF 回测</h2><div id="backtests" class="muted">读取中</div></section>
+  <section class="card"><h2>S1–S4 Shadow Mode</h2><div id="shadow" class="muted">读取中</div></section>
+  <section class="card"><h2>参考组合风险</h2><div id="risk" class="muted">读取中</div></section>
+</main>
+<script>
+const get = (path) => fetch(path).then(r => r.json());
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+Promise.all([
+  get('../outputs/v1_1/summary.json'),
+  get('../outputs/v1_1/backtests-matrix.json'),
+  get('../outputs/v1_1/shadow-report.json'),
+  get('../outputs/v1_1/reference-risk.json')
+]).then(([summary, backtests, shadow, risk]) => {
+  document.querySelector('#cards').innerHTML = [
+    ['总体状态', summary.status], ['数据质量', `${summary.quality.count} 个端点`],
+    ['回测矩阵', `${backtests.results.filter(x => x.status === 'PASS').length} PASS / ${backtests.results.filter(x => x.status === 'NOT_VERIFIED').length} 未验证`],
+    ['参考风险', risk.status]
+  ].map(([k,v]) => `<div class="card"><div class="muted">${esc(k)}</div><div class="status ${esc(v)}">${esc(v)}</div></div>`).join('');
+  const rows = backtests.results.map(x => `<tr><td>${esc(x.symbol)}</td><td>${esc(x.strategy_label || x.strategy)}</td><td class="status ${esc(x.status)}">${esc(x.status)}</td><td>${x.metrics ? `${(x.metrics.total_return * 100).toFixed(2)}% / 回撤 ${(x.metrics.max_drawdown * 100).toFixed(2)}%` : esc(x.reason)}</td></tr>`).join('');
+  document.querySelector('#backtests').innerHTML = `<table><thead><tr><th>标的</th><th>策略</th><th>状态</th><th>结果</th></tr></thead><tbody>${rows}</tbody></table>`;
+  document.querySelector('#shadow').innerHTML = `<table><thead><tr><th>标的</th><th>总体</th><th>S1</th><th>S2</th><th>S3</th><th>S4</th></tr></thead><tbody>${shadow.results.map(x => `<tr><td>${esc(x.symbol)}</td><td class="status ${esc(x.status)}">${esc(x.status)}</td>${['S1','S2','S3','S4'].map(k => `<td class="status ${esc(x.stages[k].status)}">${esc(x.stages[k].status)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
+  const rx = risk.risk_xray;
+  document.querySelector('#risk').innerHTML = `<p>参考组合为 VOO 35%、QQQM 35%、NVDA 15%、GOOGL 15%。共同交易日 ${esc(rx.inputs.aligned_days)}。</p><table><tbody><tr><th>HHI</th><td>${rx.concentration.hhi}</td></tr><tr><th>有效持仓数</th><td>${rx.concentration.effective_n.toFixed(2)}</td></tr><tr><th>年化波动</th><td>${(rx.volatility.annualized_vol * 100).toFixed(2)}%</td></tr><tr><th>最大回撤</th><td>${(rx.drawdown.max_drawdown * 100).toFixed(2)}%</td></tr></tbody></table><p class="muted">ETF 底层成分穿透和 ETF 重叠分析仍为 NOT VERIFIED。</p>`;
+}).catch(err => {
+  document.querySelector('#cards').innerHTML = `<div class="card"><span class="status FAIL">读取失败</span><p>${esc(err.message)}</p></div>`;
+});
+</script>
+</body>
+</html>

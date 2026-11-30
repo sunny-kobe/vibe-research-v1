@@ -1,0 +1,186 @@
+{
+  "status": "PASS",
+  "reference_portfolio": "计划参考组合，非用户实际持仓",
+  "weights": {
+    "VOO": 0.35,
+    "QQQM": 0.35,
+    "NVDA": 0.15,
+    "GOOGL": 0.15
+  },
+  "risk_xray": {
+    "inputs": {
+      "symbols": [
+        "VOO",
+        "QQQM",
+        "NVDA",
+        "GOOGL"
+      ],
+      "weights": {
+        "VOO": 0.35,
+        "QQQM": 0.35,
+        "NVDA": 0.15,
+        "GOOGL": 0.15
+      },
+      "aligned_days": 1255,
+      "return_observations": 1254,
+      "first_date": "2021-11-29 00:00:00",
+      "last_date": "2026-11-27 00:00:00"
+    },
+    "concentration": {
+      "hhi": 0.29,
+      "effective_n": 3.4482758620689657,
+      "top1_weight": 0.35,
+      "top3_weight": 0.85
+    },
+    "volatility": {
+      "daily_vol": 0.015430477327473989,
+      "annualized_vol": 0.24495123371710048,
+      "downside_deviation_annualized": 0.16689683725604107
+    },
+    "drawdown": {
+      "max_drawdown": -0.36819627875091393,
+      "max_drawdown_start": "2021-12-27 00:00:00",
+      "max_drawdown_trough": "2022-10-14 00:00:00"
+    },
+    "tail_risk": {
+      "var_95": 0.02467081247749108,
+      "expected_shortfall_95": 0.034274682464680996,
+      "var_99": 0.04023025801903619,
+      "expected_shortfall_99": 0.04943276662638973,
+      "method": "historical simulation (non-parametric)"
+    },
+    "diversification": {
+      "diversification_ratio": 1.1160754378644373
+    },
+    "correlation": {
+      "avg_pairwise_abs": 0.71658896704225,
+      "max_pair": {
+        "symbols": [
+          "VOO",
+          "QQQM"
+        ],
+        "corr": 0.9520164540235947
+      },
+      "beta_to_equal_weight": 0.8688458224512764
+    },
+    "risk_contribution": {
+      "shares": {
+        "VOO": 0.23183003063640026,
+        "QQQM": 0.327046609021335,
+        "NVDA": 0.28790984775490397,
+        "GOOGL": 0.15321351258736077
+      }
+    },
+    "asset_vol_annualized": {
+      "VOO": 0.17305492156952018,
+      "QQQM": 0.23564848622994167,
+      "NVDA": 0.5406236883442268,
+      "GOOGL": 0.3282953962986761
+    },
+    "correlation_matrix": {
+      "symbols": [
+        "VOO",
+        "QQQM",
+        "NVDA",
+        "GOOGL"
+      ],
+      "values": [
+        [
+          1.0,
+          0.9520164540235947,
+          0.7126342460745386,
+          0.6655968465560755
+        ],
+        [
+          0.9520164540235947,
+          1.0,
+          0.7834954548245029,
+          0.6954425113624978
+        ],
+        [
+          0.7126342460745386,
+          0.7834954548245029,
+          1.0,
+          0.4903482894122898
+        ],
+        [
+          0.6655968465560755,
+          0.6954425113624978,
+          0.4903482894122898,
+          1.0
+        ]
+      ]
+    },
+    "skipped": [],
+    "warnings": []
+  },
+  "gaps": [],
+  "lookthrough": {
+    "status": "NOT_VERIFIED",
+    "detail": "当前注册表没有 VOO / QQQM ETF 历史持仓权重端点，不能把 NVDA、GOOGL 在 ETF 内的真实权重叠加进来"
+  },
+  "etf_overlap": {
+    "status": "NOT_VERIFIED",
+    "detail": "缺少同一披露日的 ETF 成分权重数据"
+  },
+  "currency": {
+    "status": "PARTIAL",
+    "detail": "所有美股标的以 USD 价格序列计算，未接入多账户和汇率账本"
+  },
+  "provenance": {
+    "VOO": {
+      "code": "VOO",
+      "market": "us_equity",
+      "endpoint": "yahoo_kline",
+      "raw_refs": [],
+      "rows": 1255,
+      "first_bar": "2021-11-29",
+      "last_bar": "2026-11-27",
+      "halted_bars": 0,
+      "note": "ETF 扩展取数：A股腾讯前复权，涨跌停使用复权前收近似；Yahoo 不含分红调整",
+      "price_basis": "A股腾讯 qfq / 美股 Yahoo quote OHLC，未接入现金分红"
+    },
+    "QQQM": {
+      "code": "QQQM",
+      "market": "us_equity",
+      "endpoint": "yahoo_kline",
+      "raw_refs": [],
+      "rows": 1255,
+      "first_bar": "2021-11-29",
+      "last_bar": "2026-11-27",
+      "halted_bars": 0,
+      "note": "ETF 扩展取数：A股腾讯前复权，涨跌停使用复权前收近似；Yahoo 不含分红调整",
+      "price_basis": "A股腾讯 qfq / 美股 Yahoo quote OHLC，未接入现金分红"
+    },
+    "NVDA": {
+      "code": "NVDA",
+      "market": "us_equity",
+      "endpoint": "yahoo_kline",
+      "raw_refs": [],
+      "rows": 1255,
+      "first_bar": "2021-11-29",
+      "last_bar": "2026-11-27",
+      "halted_bars": 0,
+      "note": "ETF 扩展取数：A股腾讯前复权，涨跌停使用复权前收近似；Yahoo 不含分红调整",
+      "price_basis": "A股腾讯 qfq / 美股 Yahoo quote OHLC，未接入现金分红"
+    },
+    "GOOGL": {
+      "code": "GOOGL",
+      "market": "us_equity",
+      "endpoint": "yahoo_kline",
+      "raw_refs": [],
+      "rows": 1255,
+      "first_bar": "2021-11-29",
+      "last_bar": "2026-11-27",
+      "halted_bars": 0,
+      "note": "ETF 扩展取数：A股腾讯前复权，涨跌停使用复权前收近似；Yahoo 不含分红调整",
+      "price_basis": "A股腾讯 qfq / 美股 Yahoo quote OHLC，未接入现金分红"
+    }
+  },
+  "limitations": [
+    "不代表实际持仓",
+    "未做 ETF 底层穿透",
+    "Yahoo OHLC 不含现金分红总回报"
+  ],
+  "generated_at": "2026-11-30T13:01:48.309991+00:00"
+}

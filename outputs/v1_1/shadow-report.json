@@ -1,0 +1,265 @@
+{
+  "generated_at": "2026-11-30T13:01:46.572863+00:00",
+  "mode": "shadow",
+  "rule_version": "V3.2",
+  "results": [
+    {
+      "symbol": "563360",
+      "rule_version": "V3.2",
+      "mode": "shadow",
+      "generated_at": "2026-11-30T13:01:43.864580+00:00",
+      "status": "PARTIAL",
+      "stages": {
+        "S1": {
+          "status": "UNKNOWN",
+          "detail": "分钟级端点没有返回数据，无法验证 S1-A / S1-B"
+        },
+        "S2": {
+          "status": "FAIL",
+          "detail": "收盘站在 MA20 上方且 MA20 近 5 个交易日未走弱"
+        },
+        "S3": {
+          "status": "FAIL",
+          "detail": "高低点抬升、MA20 改善且收盘站上 MA60"
+        },
+        "S4": {
+          "status": "FAIL",
+          "detail": "MA60 趋平或向上、价格延续突破条件满足；盈利与估值反证尚未接入"
+        }
+      },
+      "data": {
+        "daily_rows": 518,
+        "daily_source": "tencent",
+        "daily_fetched_at": "2026-11-30T21:01:43+08:00",
+        "intraday_rows": 0,
+        "intraday_source": null
+      },
+      "legacy_v32": {
+        "status": "NOT_VERIFIED",
+        "detail": "审计未找到可机器读取的原正式 V3.2 判断快照，当前只记录扩展规则结果"
+      },
+      "notification": "suppressed_shadow_mode",
+      "limits": [
+        "S1-S4 不生成交易指令",
+        "S2-S4 只使用已完成日 K",
+        "S2-S4 的金额上限和跳级规则未在此模块自动执行",
+        "旧 V3.2 结果没有可比快照，因此没有伪造差异"
+      ]
+    },
+    {
+      "symbol": "159915",
+      "rule_version": "V3.2",
+      "mode": "shadow",
+      "generated_at": "2026-11-30T13:01:44.448510+00:00",
+      "status": "PARTIAL",
+      "stages": {
+        "S1": {
+          "status": "UNKNOWN",
+          "detail": "分钟级端点没有返回数据，无法验证 S1-A / S1-B"
+        },
+        "S2": {
+          "status": "FAIL",
+          "detail": "收盘站在 MA20 上方且 MA20 近 5 个交易日未走弱"
+        },
+        "S3": {
+          "status": "FAIL",
+          "detail": "高低点抬升、MA20 改善且收盘站上 MA60"
+        },
+        "S4": {
+          "status": "FAIL",
+          "detail": "MA60 趋平或向上、价格延续突破条件满足；盈利与估值反证尚未接入"
+        }
+      },
+      "data": {
+        "daily_rows": 641,
+        "daily_source": "tencent",
+        "daily_fetched_at": "2026-11-30T21:01:44+08:00",
+        "intraday_rows": 0,
+        "intraday_source": null
+      },
+      "legacy_v32": {
+        "status": "NOT_VERIFIED",
+        "detail": "审计未找到可机器读取的原正式 V3.2 判断快照，当前只记录扩展规则结果"
+      },
+      "notification": "suppressed_shadow_mode",
+      "limits": [
+        "S1-S4 不生成交易指令",
+        "S2-S4 只使用已完成日 K",
+        "S2-S4 的金额上限和跳级规则未在此模块自动执行",
+        "旧 V3.2 结果没有可比快照，因此没有伪造差异"
+      ]
+    },
+    {
+      "symbol": "512480",
+      "rule_version": "V3.2",
+      "mode": "shadow",
+      "generated_at": "2026-11-30T13:01:44.974953+00:00",
+      "status": "PARTIAL",
+      "stages": {
+        "S1": {
+          "status": "UNKNOWN",
+          "detail": "分钟级端点没有返回数据，无法验证 S1-A / S1-B"
+        },
+        "S2": {
+          "status": "FAIL",
+          "detail": "收盘站在 MA20 上方且 MA20 近 5 个交易日未走弱"
+        },
+        "S3": {
+          "status": "FAIL",
+          "detail": "高低点抬升、MA20 改善且收盘站上 MA60"
+        },
+        "S4": {
+          "status": "FAIL",
+          "detail": "MA60 趋平或向上、价格延续突破条件满足；盈利与估值反证尚未接入"
+        }
+      },
+      "data": {
+        "daily_rows": 641,
+        "daily_source": "tencent",
+        "daily_fetched_at": "2026-11-30T21:01:44+08:00",
+        "intraday_rows": 0,
+        "intraday_source": null
+      },
+      "legacy_v32": {
+        "status": "NOT_VERIFIED",
+        "detail": "审计未找到可机器读取的原正式 V3.2 判断快照，当前只记录扩展规则结果"
+      },
+      "notification": "suppressed_shadow_mode",
+      "limits": [
+        "S1-S4 不生成交易指令",
+        "S2-S4 只使用已完成日 K",
+        "S2-S4 的金额上限和跳级规则未在此模块自动执行",
+        "旧 V3.2 结果没有可比快照，因此没有伪造差异"
+      ]
+    },
+    {
+      "symbol": "159819",
+      "rule_version": "V3.2",
+      "mode": "shadow",
+      "generated_at": "2026-11-30T13:01:45.541114+00:00",
+      "status": "PARTIAL",
+      "stages": {
+        "S1": {
+          "status": "UNKNOWN",
+          "detail": "分钟级端点没有返回数据，无法验证 S1-A / S1-B"
+        },
+        "S2": {
+          "status": "FAIL",
+          "detail": "收盘站在 MA20 上方且 MA20 近 5 个交易日未走弱"
+        },
+        "S3": {
+          "status": "FAIL",
+          "detail": "高低点抬升、MA20 改善且收盘站上 MA60"
+        },
+        "S4": {
+          "status": "FAIL",
+          "detail": "MA60 趋平或向上、价格延续突破条件满足；盈利与估值反证尚未接入"
+        }
+      },
+      "data": {
+        "daily_rows": 640,
+        "daily_source": "tencent",
+        "daily_fetched_at": "2026-11-30T21:01:45+08:00",
+        "intraday_rows": 0,
+        "intraday_source": null
+      },
+      "legacy_v32": {
+        "status": "NOT_VERIFIED",
+        "detail": "审计未找到可机器读取的原正式 V3.2 判断快照，当前只记录扩展规则结果"
+      },
+      "notification": "suppressed_shadow_mode",
+      "limits": [
+        "S1-S4 不生成交易指令",
+        "S2-S4 只使用已完成日 K",
+        "S2-S4 的金额上限和跳级规则未在此模块自动执行",
+        "旧 V3.2 结果没有可比快照，因此没有伪造差异"
+      ]
+    },
+    {
+      "symbol": "515880",
+      "rule_version": "V3.2",
+      "mode": "shadow",
+      "generated_at": "2026-11-30T13:01:46.050921+00:00",
+      "status": "PARTIAL",
+      "stages": {
+        "S1": {
+          "status": "UNKNOWN",
+          "detail": "分钟级端点没有返回数据，无法验证 S1-A / S1-B"
+        },
+        "S2": {
+          "status": "FAIL",
+          "detail": "收盘站在 MA20 上方且 MA20 近 5 个交易日未走弱"
+        },
+        "S3": {
+          "status": "FAIL",
+          "detail": "高低点抬升、MA20 改善且收盘站上 MA60"
+        },
+        "S4": {
+          "status": "FAIL",
+          "detail": "MA60 趋平或向上、价格延续突破条件满足；盈利与估值反证尚未接入"
+        }
+      },
+      "data": {
+        "daily_rows": 641,
+        "daily_source": "tencent",
+        "daily_fetched_at": "2026-11-30T21:01:45+08:00",
+        "intraday_rows": 0,
+        "intraday_source": null
+      },
+      "legacy_v32": {
+        "status": "NOT_VERIFIED",
+        "detail": "审计未找到可机器读取的原正式 V3.2 判断快照，当前只记录扩展规则结果"
+      },
+      "notification": "suppressed_shadow_mode",
+      "limits": [
+        "S1-S4 不生成交易指令",
+        "S2-S4 只使用已完成日 K",
+        "S2-S4 的金额上限和跳级规则未在此模块自动执行",
+        "旧 V3.2 结果没有可比快照，因此没有伪造差异"
+      ]
+    },
+    {
+      "symbol": "601899",
+      "rule_version": "V3.2",
+      "mode": "shadow",
+      "generated_at": "2026-11-30T13:01:46.572645+00:00",
+      "status": "PARTIAL",
+      "stages": {
+        "S1": {
+          "status": "UNKNOWN",
+          "detail": "分钟级端点没有返回数据，无法验证 S1-A / S1-B"
+        },
+        "S2": {
+          "status": "FAIL",
+          "detail": "收盘站在 MA20 上方且 MA20 近 5 个交易日未走弱"
+        },
+        "S3": {
+          "status": "FAIL",
+          "detail": "高低点抬升、MA20 改善且收盘站上 MA60"
+        },
+        "S4": {
+          "status": "FAIL",
+          "detail": "MA60 趋平或向上、价格延续突破条件满足；盈利与估值反证尚未接入"
+        }
+      },
+      "data": {
+        "daily_rows": 641,
+        "daily_source": "tencent",
+        "daily_fetched_at": "2026-11-30T21:01:46+08:00",
+        "intraday_rows": 0,
+        "intraday_source": null
+      },
+      "legacy_v32": {
+        "status": "NOT_VERIFIED",
+        "detail": "审计未找到可机器读取的原正式 V3.2 判断快照，当前只记录扩展规则结果"
+      },
+      "notification": "suppressed_shadow_mode",
+      "limits": [
+        "S1-S4 不生成交易指令",
+        "S2-S4 只使用已完成日 K",
+        "S2-S4 的金额上限和跳级规则未在此模块自动执行",
+        "旧 V3.2 结果没有可比快照，因此没有伪造差异"
+      ]
+    }
+  ]
+}
