@@ -273,6 +273,29 @@ python -m v1_2.monitor health
 
 浏览器和健康摘要只显示数量。单条复查、标的和归档文件可在本地 CLI 查看。同一决定同一天只产生一个本地事件，改期或关闭会更新旧记录。复查事件留在私有 SQLite，本地发送器始终排除这一类型。
 
+### 将上游研究绑定至决定版本
+
+在上游工作台找到已完成校验的运行 ID。以下命令仅从本机回环 API 读取，不会发起研究。用工作台实际的 token 文件，自定义端口可指定 `--port`。报告和证据正文写入私有快照，终端只返回元数据。
+
+```sh
+run_id="run-id-from-workbench"
+python -m v1_2.research_snapshot capture "$run_id" --token-file "$VIBE_RESEARCH_HOME/.local/api.token"
+```
+
+`capture` 返回 `snapshot_file` 和 SHA-256。可用 `inspect` 校验文件及查看摘要。把已实际用于决定的同标的快照用 `--research-snapshot` 传给 `decision record`。可以重复使用该参数引用不同运行。同一运行在同一决定版本只能引用一个快照。已有决定可追加新版本，保留原先引用。
+
+```sh
+# 替换为 capture 返回的实际快照路径。
+snapshot=".local/research/snapshot-fingerprint.json"
+python -m v1_2.research_snapshot inspect "$snapshot"
+python -m v1_2.decision record .local/manual-decision.json --review .local/review.json --research-snapshot "$snapshot"
+# 替换为 record 返回的归档文件。
+revision=".local/decisions/decision-revision.json"
+python -m v1_2.decision verify "$revision" --research-archive .local/research
+```
+
+已通过校验的运行仍可能处于 `incomplete`。摘要分别保存运行状态、证据覆盖、缺失取数时间和运行结束后补取的条数。一份后来才归档的材料可以用于新版本，无法作为以前版本的已归档依据。内容指纹用于复核版本一致性。附加研究不改变原资金、风险或交易审批状态。
+
 ```sh
 python -m playwright install chromium
 python -m pytest -q v1_1/tests v1_2/tests

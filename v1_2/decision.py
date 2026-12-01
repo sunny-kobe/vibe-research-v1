@@ -13,6 +13,7 @@ from .accounts import AccountEvidenceError, amount, read_checkpoint, timestamp, 
 from .calendar import CN
 from .exposure import CASH, analyze, load_disclosure_evidence, normalize_weights, values_by_currency_cny
 from .portfolio import position_code
+from .research_snapshot import DIGEST, decision_reference
 from .risk_policy import evaluate_policy, review_drawdown
 from .state import encode
 from .strategy import DEFAULT_CONFIG, funding, load_config
@@ -131,7 +132,7 @@ def build_review(checkpoint, policy_path, proposal, *, disclosures=None, config_
             "tactical": tactical}
 
 
-def record_decision(review_path, note, archive, *, previous=None, retrospective=None, now=None):
+def record_decision(review_path, note, archive, *, previous=None, retrospective=None, research_snapshots=(), now=None):
     now = now or datetime.now(timezone.utc)
     raw = review_path.read_bytes()
     review = json.loads(raw, object_pairs_hook=unique_object)
@@ -187,12 +188,17 @@ def record_decision(review_path, note, archive, *, previous=None, retrospective=
         if sha256(source_path.read_bytes()).hexdigest() != outcome["decision_sha256"]:
             raise ValueError("RETROSPECTIVE_DECISION_FINGERPRINT_MISMATCH")
         attachment = {"sha256": sha256(outcome_raw).hexdigest(), "report": outcome}
+    references = [decision_reference(path, symbol, now) for path in research_snapshots]
+    if len({ref["run_id"] for ref in references}) != len(references):
+        raise ValueError("DUPLICATE_RESEARCH_RUN_REFERENCE")
     location = archive / f"{decision_id}-{revision:06d}.json"
     record = {"version": 1, "decision_id": decision_id, "revision": revision, "previous_sha256": parent,
               "symbol": symbol, "track": track, "recorded_at": now.isoformat(), "review_sha256": sha256(raw).hexdigest(),
               "decision": note, "review": review}
     if attachment is not None:
         record["retrospective"] = attachment
+    if references:
+        record["research"] = references
     with NamedTemporaryFile(dir=archive, prefix=".decision-", delete=False) as file:
         pending = Path(file.name)
         try:
@@ -204,7 +210,7 @@ def record_decision(review_path, note, archive, *, previous=None, retrospective=
     return location
 
 
-def verify_revisions(latest):
+def verify_revisions(latest, *, research_archive=None):
     if latest.is_symlink() or not latest.is_file():
         raise ValueError("INVALID_DECISION_ARCHIVE_PATH")
     raw = latest.read_bytes()
@@ -215,6 +221,7 @@ def verify_revisions(latest):
     scope = record["symbol"], record["track"]
     latest_digest = sha256(raw).hexdigest()
     previous_digest = None
+    research_count = 0
     for number in range(revision, 0, -1):
         path = latest.parent / f"{uid}-{number:06d}.json"
         if path.is_symlink() or not path.is_file():
@@ -228,10 +235,24 @@ def verify_revisions(latest):
         if (current["version"] != 1 or current["decision_id"] != uid or current["revision"] != number
                 or (current["symbol"], current["track"]) != scope):
             raise ValueError("DECISION_REVISION_SCOPE_MISMATCH")
+        if research_archive is not None:
+            for ref in current.get("research", []):
+                digest = ref["sha256"]
+                if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
+                    raise ValueError("INVALID_DECISION_RESEARCH_FINGERPRINT")
+                match = decision_reference(
+                    research_archive / f"{digest}.json", current["symbol"], timestamp(current["recorded_at"]),
+                )
+                if match != ref:
+                    raise ValueError("DECISION_RESEARCH_REFERENCE_MISMATCH")
+                research_count += 1
         previous_digest = current["previous_sha256"]
     if previous_digest is not None:
         raise ValueError("DECISION_FIRST_REVISION_HAS_PARENT")
-    return {"status": "VERIFIED", "decision_id": uid, "revisions": revision, "latest_sha256": latest_digest}
+    result = {"status": "VERIFIED", "decision_id": uid, "revisions": revision, "latest_sha256": latest_digest}
+    if research_archive is not None:
+        result["research_snapshots_verified"] = research_count
+    return result
 
 
 def read_verified_revision(path):
@@ -259,9 +280,11 @@ def main():
     save.add_argument("--archive", type=Path, default=ROOT / ".local" / "decisions")
     save.add_argument("--previous", type=Path)
     save.add_argument("--retrospective", type=Path)
+    save.add_argument("--research-snapshot", type=Path, action="append", default=[])
 
     verify = commands.add_parser("verify")
     verify.add_argument("latest", type=Path)
+    verify.add_argument("--research-archive", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "preview":
@@ -271,10 +294,10 @@ def main():
         elif args.command == "record":
             note = json.loads(args.decision.read_bytes(), object_pairs_hook=unique_object)
             record = record_decision(args.review, note, args.archive, previous=args.previous,
-                                     retrospective=args.retrospective)
+                                     retrospective=args.retrospective, research_snapshots=args.research_snapshot)
             print(encode({"status": "RECORDED", "revision_file": str(record)}))
         else:
-            print(encode(verify_revisions(args.latest)))
+            print(encode(verify_revisions(args.latest, research_archive=args.research_archive)))
     except AccountEvidenceError as exc:
         parser.exit(1, f"account evidence unavailable: {exc}\n")
     except (ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError) as exc:
