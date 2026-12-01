@@ -296,6 +296,39 @@ python -m v1_2.decision verify "$revision" --research-archive .local/research
 
 已通过校验的运行仍可能处于 `incomplete`。摘要分别保存运行状态、证据覆盖、缺失取数时间和运行结束后补取的条数。一份后来才归档的材料可以用于新版本，无法作为以前版本的已归档依据。内容指纹用于复核版本一致性。附加研究不改变原资金、风险或交易审批状态。
 
+### 估值及长期收益情景
+
+将同一份已归档研究快照与本地估值计划一起输入。计划用 `price_evidence_id` 和 `earnings_evidence_ids` 明确选择价格及四个连续季度的基本 EPS。需确认每股股本口径可比。估值时间 `valuation_at` 带时区，晚于归档时间，报价的新鲜度由 `max_quote_age_days` 设置。结果保存在本地。
+
+```sh
+umask 077
+python -m v1_2.valuation .local/valuation-plan.json --research "$snapshot" > .local/valuation-report.json
+```
+
+计划格式示意。示例增长率、倍数、分红、基准和折现率均为假设。
+
+```json
+{
+  "version": 1, "symbol": "NVDA", "valuation_at": "2026-12-02T10:00:00+08:00",
+  "price_evidence_id": "price-id", "earnings_evidence_ids": ["q1-id","q2-id","q3-id","q4-id"],
+  "share_basis_confirmed": true, "max_quote_age_days": 7,
+  "eps_adjustment": {"value":"0","reason":"示例未作正常化调整"},
+  "fcfe_per_share": {"value":"6","reason":"示例的每股股东自由现金流假设"},
+  "scenarios": {
+    "bear": {"earnings_growth":"0","valuation_pe":"12","exit_pe":"12","payout_ratio":".1","fcfe_growth":"0","discount_rate":".15","terminal_growth":".03"},
+    "base": {"earnings_growth":".1","valuation_pe":"16","exit_pe":"16","payout_ratio":".1","fcfe_growth":".1","discount_rate":".12","terminal_growth":".03"},
+    "bull": {"earnings_growth":".2","valuation_pe":"20","exit_pe":"20","payout_ratio":".1","fcfe_growth":".2","discount_rate":".10","terminal_growth":".03"}
+  },
+  "benchmark": {"currency":"USD","weights":{"VOO":".7","QQQM":".3"},"annual_returns":{"VOO":".06","QQQM":".08"}},
+  "permanent_earnings_impairment": ".5",
+  "sensitivity": {"discount_rates":[".10",".12",".14"],"terminal_growth_rates":[".02",".03",".04"]}
+}
+```
+
+- `--reported-financials` 可输入从发行人披露整理的四季基本 EPS 和非 GAAP FCF。程序核对标的、币种、报告期、发布日期和 EPS，保留每季来源链接。CLI 不联网核验用户提供的链接。[NVDA 四季披露示例](v1_2/examples/nvda-fy27q3-financials.json)
+- 正常化 EPS、PE 估值、DCF 及反向 DCF 各自保留输入口径。DCF 按 5 年显式股东现金流和终值计算，反求前 5 年增长率的范围为 −99% 至 200%。当没有明确 FCFE 假设时，已披露历史 FCF 仍可查看，DCF 保持待核验。
+- 3／5／10 年场景按中途年度分红和期末退出价值计算 IRR，使用 365 天等间隔。VOO／QQQM 基准用同币种、用户指定总回报假设及买入持有权重。场景计算暂未纳入税费和汇率变化。永久损失压力以 Bear 第 5 年退出价为基础，在盈利永久折损情形下重算退出价。
+
 ```sh
 python -m playwright install chromium
 python -m pytest -q v1_1/tests v1_2/tests

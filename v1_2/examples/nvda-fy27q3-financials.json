@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "symbol": "NVDA",
+  "currency": "USD",
+  "basis": "ISSUER_NON_GAAP_FCF",
+  "quarters": [
+    {
+      "period": "2025-10-27..2026-01-25",
+      "publication_date": "2026-02-25",
+      "source": "https://nvidianews.nvidia.com/news/nvidia-announces-financial-results-for-fourth-quarter-and-fiscal-2026",
+      "basic_eps": "1.77",
+      "free_cash_flow_millions": "34902"
+    },
+    {
+      "period": "2026-01-26..2026-04-26",
+      "publication_date": "2026-05-20",
+      "source": "https://nvidianews.nvidia.com/news/nvidia-announces-financial-results-for-first-quarter-fiscal-2027",
+      "basic_eps": "2.40",
+      "free_cash_flow_millions": "48554"
+    },
+    {
+      "period": "2026-04-27..2026-07-26",
+      "publication_date": "2026-08-26",
+      "source": "https://nvidianews.nvidia.com/news/nvidia-announces-financial-results-for-second-quarter-fiscal-2027",
+      "basic_eps": "2.47",
+      "free_cash_flow_millions": "21341"
+    },
+    {
+      "period": "2026-07-27..2026-10-25",
+      "publication_date": "2026-11-17",
+      "source": "https://nvidianews.nvidia.com/news/nvidia-announces-financial-results-for-third-quarter-fiscal-2027/",
+      "basic_eps": "2.71",
+      "free_cash_flow_millions": "43777"
+    }
+  ]
+}
