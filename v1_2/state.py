@@ -8,6 +8,9 @@ import sqlite3
 import subprocess
 
 
+LOCAL_REVIEW_KIND = "DECISION_REVIEW"
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, default=str, allow_nan=False)
 
@@ -91,9 +94,9 @@ def drain(db, sender, now=None, shadow=True, *, test_id=None, allow_test=True):
     db.execute("BEGIN IMMEDIATE")
     try:
         rows = db.execute("""SELECT id,body,kind,expires_at,tries FROM outbox
-                             WHERE state='PENDING' AND next_at<=? AND (? IS NULL OR id=?)
+                             WHERE state='PENDING' AND kind!=? AND next_at<=? AND (? IS NULL OR id=?)
                              AND (? OR kind!='TEST') ORDER BY next_at LIMIT 4""",
-                          (stamp, test_id, test_id, allow_test)).fetchall()
+                          (LOCAL_REVIEW_KIND, stamp, test_id, test_id, allow_test)).fetchall()
         for key, body, kind, expires_at, tries in rows:
             detail = None
             next_at = stamp

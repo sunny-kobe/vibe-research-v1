@@ -67,12 +67,15 @@ def test_dashboard_chromium_and_missing_fields(tmp_path):
         "run_id": "monitor-fixture", "report_version": "1.2", "rule_version": "V3.5",
         "latest_valid_quote_at": "2026-12-01T16:15:00+08:00", "results": {"TEST-ETF": None},
         "calendar": {"CN": {"status": "RENEWAL_DUE", "verified_through": "2026-12-31"}},
+        "decision_reviews": {"status": "PARTIAL", "as_of_date": "2026-12-02", "due": 1,
+                             "overdue": 2, "upcoming": 3, "invalid": 1},
     })
     with browser_page(tmp_path) as page:
         assert "current · 版本 1.2" in page.locator("#meta").inner_text()
         assert "monitor-fixture" in page.locator("#monitor").inner_text()
         assert "2026-12-01T16:15:00+08:00" in page.locator("#monitor").inner_text()
         assert "A 股交易日历待续期，已核验至 2026-12-31" in page.locator("#monitor").inner_text()
+        assert "决定复查 2026-12-02 · 今日 1 · 逾期 2 · 待到期 3 · 归档未核验 1" in page.locator("#monitor").inner_text()
         assert "10.00% / UNKNOWN" in page.locator("#backtests").inner_text()
         assert "NOT_VERIFIED" in page.locator("#shadow").inner_text()
         assert "S1-A" in page.locator("#shadow").inner_text()

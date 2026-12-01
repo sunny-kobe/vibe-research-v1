@@ -259,6 +259,20 @@ python -m v1_2.decision record .local/revisited-decision.json --review .local/re
 - 可用 `--benchmark` 提供用户已确认的人民币总回报序列。格式为 `version: 1`、`confirmed: true`、`basis: "TOTAL_RETURN_CNY"`、`weights` 和 `observations`。权重例为 `{"VOO":".70","QQQM":".30"}`。每个观测含带时区的 `at`、`source_ref`、`VOO` 和 `QQQM` 的总回报值。每笔成交和期末都要有同期观测。以每笔实际含费投入为基准资本，按给定比例买入后持有，缺观测时基准差额保持未知。
 - 归档时成交报告必须指向本决定链上存在且内容一致的原始版本。后续决定和复盘追加为新版本。当前按单条决定复核，跨决定的成交 ID 排重、卖出后批次归因、收益归因及真实账单验收仍待完成。
 
+### 决策复查清单
+
+默认将每条决定的 `next_review_date` 作为复查日。清单按上海日期显示今日、逾期、待到期。改期请在同一决定链追加版本。要结束跟踪，在新版本的手工决定中加入 `"review_state": "CLOSED"`，这时可以省略 `next_review_date`。恢复时填写 `"review_state": "OPEN"` 和新的日期。
+
+```sh
+python -m v1_2.review_agenda --archive .local/decisions
+python -m v1_2.monitor once --decision-archive .local/decisions
+python -m v1_2.monitor health
+```
+
+把 `--decision-archive .local/decisions` 加到原后台启动命令，或设置 `VIBE_DECISION_ARCHIVE`，可让后台在交易日和休市时统一更新。复查只看最新的可验证版本。损坏的最新版单独计为未核验，归档目录不可读时标为不可用。
+
+浏览器和健康摘要只显示数量。单条复查、标的和归档文件可在本地 CLI 查看。同一决定同一天只产生一个本地事件，改期或关闭会更新旧记录。复查事件留在私有 SQLite，本地发送器始终排除这一类型。
+
 ```sh
 python -m playwright install chromium
 python -m pytest -q v1_1/tests v1_2/tests

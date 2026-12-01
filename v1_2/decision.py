@@ -150,7 +150,10 @@ def record_decision(review_path, note, archive, *, previous=None, retrospective=
     if not all(isinstance(note.get(key), list) and note[key] and
                all(isinstance(entry, str) and entry.strip() for entry in note[key]) for key in lists):
         raise ValueError("DECISION_ASSUMPTIONS_AND_EVIDENCE_REQUIRED")
-    if date.fromisoformat(note["next_review_date"]) < now.astimezone(CN).date():
+    review_state = note.get("review_state", "OPEN")
+    if review_state not in {"OPEN", "CLOSED"}:
+        raise ValueError("INVALID_DECISION_REVIEW_STATE")
+    if review_state == "OPEN" and date.fromisoformat(note["next_review_date"]) < now.astimezone(CN).date():
         raise ValueError("NEXT_REVIEW_DATE_IS_PAST")
 
     archive.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -202,6 +205,8 @@ def record_decision(review_path, note, archive, *, previous=None, retrospective=
 
 
 def verify_revisions(latest):
+    if latest.is_symlink() or not latest.is_file():
+        raise ValueError("INVALID_DECISION_ARCHIVE_PATH")
     raw = latest.read_bytes()
     record = json.loads(raw, object_pairs_hook=unique_object)
     uid, revision = record["decision_id"], record["revision"]
@@ -212,6 +217,8 @@ def verify_revisions(latest):
     previous_digest = None
     for number in range(revision, 0, -1):
         path = latest.parent / f"{uid}-{number:06d}.json"
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("INVALID_DECISION_ARCHIVE_PATH")
         content = raw if number == revision else path.read_bytes()
         if number == revision and path.resolve() != latest.resolve():
             raise ValueError("INVALID_DECISION_ARCHIVE_PATH")
@@ -225,6 +232,14 @@ def verify_revisions(latest):
     if previous_digest is not None:
         raise ValueError("DECISION_FIRST_REVISION_HAS_PARENT")
     return {"status": "VERIFIED", "decision_id": uid, "revisions": revision, "latest_sha256": latest_digest}
+
+
+def read_verified_revision(path):
+    verified = verify_revisions(path)
+    raw = path.read_bytes()
+    if sha256(raw).hexdigest() != verified["latest_sha256"]:
+        raise ValueError("DECISION_CHANGED_DURING_REVIEW")
+    return json.loads(raw, object_pairs_hook=unique_object), verified["latest_sha256"]
 
 
 def main():

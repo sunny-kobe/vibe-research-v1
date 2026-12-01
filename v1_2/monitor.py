@@ -19,6 +19,7 @@ from uuid import uuid4
 from .calendar import CN, coverage, latest_complete_end, phase, previous_trading_day, sessions
 from .market import (Quote, complete_bars, eastmoney_bars, eastmoney_quote, final_daily_bar,
                      quote_quality, tencent_bars, tencent_quotes)
+from .review_agenda import scan_archive, sync_local_events
 from .state import connect, drain, encode, queue, read_summary, send
 from .strategy import DEFAULT_CONFIG, evaluate, load_config
 
@@ -29,7 +30,8 @@ LOG = logging.getLogger("vibe-monitor")
 
 
 class Monitor:
-    def __init__(self, config, db_path, ledger, report, holdings_view=None, accounts_snapshot=None):
+    def __init__(self, config, db_path, ledger, report, holdings_view=None, accounts_snapshot=None,
+                 decision_archive=None):
         self.config = config
         self.params = config["engineering_assumptions"]
         self.universe = config["universe"]
@@ -39,6 +41,7 @@ class Monitor:
         self.stock_api = os.getenv("VIBE_STOCK_API_BIN")
         self.holdings_view = holdings_view
         self.accounts_snapshot = accounts_snapshot
+        self.decision_archive = decision_archive
 
     def source(self, scope, name, fn, validate, attempts):
         key = scope, name
@@ -267,6 +270,10 @@ class Monitor:
                       "calendar": {market: coverage(day, market) for market in ("CN", "HK")},
                       "daily": daily, "daily_confirmed": len(daily) == len(candidates),
                       "attempts": [{k: v for k, v in item.items() if k != "raw"} for item in attempts]}
+            if self.decision_archive is not None:
+                agenda = scan_archive(self.decision_archive, stamp)
+                sync_local_events(db, agenda, stamp)
+                report["decision_reviews"] = agenda["summary"]
             db.execute("INSERT INTO rounds VALUES (?,?,?)", (rid, stamp.isoformat(), encode(report)))
             db.executemany("""INSERT INTO attempts (round_id,scope,source,at,status,reason,raw)
                               VALUES (?,?,?,?,?,?,?)""",
@@ -342,11 +349,12 @@ def main():
     parser.add_argument("--ledger", default=os.getenv("VIBE_LEDGER_PATH", ROOT / ".local" / "ledger.json"))
     parser.add_argument("--holdings-view", default=os.getenv("VIBE_HOLDINGS_VIEW"))
     parser.add_argument("--accounts-snapshot", default=os.getenv("VIBE_ACCOUNTS_SNAPSHOT"))
+    parser.add_argument("--decision-archive", type=Path, default=os.getenv("VIBE_DECISION_ARCHIVE"))
     parser.add_argument("--channel", choices=["off", "lark", "macos"], default=os.getenv("VIBE_NOTIFY_CHANNEL", "off"))
     args = parser.parse_args()
     if args.action == "health":
         report = read_summary(args.db)
-        health = {key: report.get(key) for key in ("run_id", "at", "status", "mode", "latest_valid_quote_at", "calendar")}
+        health = {key: report.get(key) for key in ("run_id", "at", "status", "mode", "latest_valid_quote_at", "calendar", "decision_reviews")}
         if report:
             health["heartbeat_age_seconds"] = (datetime.now(timezone.utc) - datetime.fromisoformat(report["at"])).total_seconds()
         print(encode(health))
@@ -370,7 +378,8 @@ def main():
     cfg = load_config(args.config)
     if cfg["mode"] == "enabled" and args.channel != "lark":
         parser.error("enabled mode requires a configured idempotent Lark channel")
-    monitor = Monitor(cfg, args.db, args.ledger, args.report, args.holdings_view, args.accounts_snapshot)
+    monitor = Monitor(cfg, args.db, args.ledger, args.report, args.holdings_view, args.accounts_snapshot,
+                      args.decision_archive)
     stopped = Event()
     signal.signal(signal.SIGTERM, lambda *_: stopped.set())
     signal.signal(signal.SIGINT, lambda *_: stopped.set())

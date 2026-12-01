@@ -9,7 +9,7 @@ import re
 
 from .accounts import AccountEvidenceError, amount, read_checkpoint, timestamp, unique_object
 from .calendar import CN
-from .decision import verify_revisions
+from .decision import read_verified_revision
 from .portfolio import position_code
 from .state import encode
 from .strategy import DEFAULT_CONFIG, load_config
@@ -112,11 +112,7 @@ def compare_benchmark(baseline, fills, close, pnl):
 
 def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAULT_CONFIG, benchmark=None, now=None):
     now = now or datetime.now(timezone.utc)
-    verified = verify_revisions(decision_path)
-    raw = decision_path.read_bytes()
-    if sha256(raw).hexdigest() != verified["latest_sha256"]:
-        raise ValueError("DECISION_CHANGED_DURING_REVIEW")
-    archived = json.loads(raw, object_pairs_hook=unique_object)
+    archived, decision_hash = read_verified_revision(decision_path)
     symbol = position_code(archived["symbol"])
     review = archived["review"]
     if not symbol.isdecimal() or review["symbol"] != symbol or review["execution"] != "HYPOTHETICAL":
@@ -145,7 +141,7 @@ def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAU
     candidates = {ident: row for ident, row in new_rows.items() if row["type"] == "buy"}
     fills = link_fills(spec, candidates, after, end_at)
     out = {"version": 1, "decision_id": archived["decision_id"], "decision_revision": archived["revision"],
-           "decision_sha256": verified["latest_sha256"], "symbol": symbol, "track": archived["track"],
+           "decision_sha256": decision_hash, "symbol": symbol, "track": archived["track"],
            "action": archived["decision"]["action"], "close_at": end_at.isoformat(),
            "evidence": {"opening": start_evidence, "closing": end_evidence,
                         "statement_refs": spec.get("source_refs", []), "execution_evidence_sha256": input_digest(spec)},

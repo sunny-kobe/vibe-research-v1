@@ -106,6 +106,13 @@ async function monitoring() {
     render('monitor', '监控报告缺失或版本不匹配');
     return;
   }
+  const reviews = report.decision_reviews;
+  const reviewed = reviews?.status === 'READY' || reviews?.status === 'PARTIAL';
+  const reviewText = reviewed
+    ? '决定复查 ' + esc(reviews.as_of_date) + ' · 今日 ' + esc(reviews.due) +
+      ' · 逾期 ' + esc(reviews.overdue) + ' · 待到期 ' + esc(reviews.upcoming) +
+      (reviews.invalid ? ' · 归档未核验 ' + esc(reviews.invalid) : '')
+    : '决定复查归档不可用';
   const age = (Date.now() - Date.parse(report.at)) / 1000;
   const healthy = Number.isFinite(age) && age >= 0 && age <= 180;
   render('monitor', '<p>状态 ' + esc(healthy ? report.status : 'STALE') +
@@ -115,6 +122,7 @@ async function monitoring() {
     (report.calendar?.CN?.status === 'RENEWAL_DUE'
       ? '<p>A 股交易日历待续期，已核验至 ' + esc(report.calendar.CN.verified_through) + '。</p>'
       : '') +
+    (reviews ? '<p>' + reviewText + '</p>' : '') +
     table(['标的', '当前快照', 'S1-A', 'S1-B', '日 K'], Object.entries(report.results || {}).map(([symbol, row]) =>
       [symbol, row?.status, row?.stages?.['S1-A']?.status, row?.stages?.['S1-B']?.status,
         report.daily?.[symbol]?.status])));
