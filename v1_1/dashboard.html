@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Vibe-Research V1.1</title>
+  <link rel="icon" href="data:," />
+  <title>Vibe-Research V1.2</title>
   <style>
     body { margin: 0; background: #111315; color: #e8ecef; font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
     main { max-width: 1180px; margin: 0 auto; padding: 28px; }
@@ -22,36 +23,96 @@
 </head>
 <body>
 <main>
-  <h1>Vibe-Research V1.1</h1>
-  <p id="meta">只读本地体检面板。数据来自同一次 V1.1.1 审计运行，所有缺口保留原样。</p>
+  <h1>Vibe-Research V1.2</h1>
+  <p id="meta">读取本地研究报告</p>
+  <section class="card"><h2>实时监控</h2><div id="monitor">读取中</div></section>
   <section class="grid" id="cards"></section>
   <section class="card"><h2>ETF 回测</h2><div id="backtests" class="muted">读取中</div></section>
   <section class="card"><h2>S1–S4 Shadow Mode</h2><div id="shadow" class="muted">读取中</div></section>
   <section class="card"><h2>参考组合风险</h2><div id="risk" class="muted">读取中</div></section>
 </main>
 <script>
-const get = (path) => fetch(path).then(r => r.json());
-const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-get('../outputs/v1_1/latest.json').then(latest => get('../outputs/v1_1/' + latest.summary_path).then(summary => Promise.all([
-  Promise.resolve(summary),
-  get('../outputs/v1_1/' + summary.backtests.path),
-  get('../outputs/v1_1/' + summary.shadow.path),
-  get('../outputs/v1_1/' + summary.risk.path)
-]))).then(([summary, backtests, shadow, risk]) => {
-  document.querySelector('#meta').textContent = `运行 ${summary.run_id} · 报告生成 ${summary.generated_at} · 数据查询至 ${summary.data_query_time || 'UNKNOWN'}`;
-  document.querySelector('#cards').innerHTML = [
-    ['总体状态', summary.status], ['数据质量', `${summary.quality.count} 个端点`],
-    ['回测矩阵', `${backtests.results.filter(x => x.status === 'PASS').length} PASS / ${backtests.results.filter(x => x.status === 'NOT_VERIFIED').length} 未验证`],
-    ['参考风险', risk.status]
-  ].map(([k,v]) => `<div class="card"><div class="muted">${esc(k)}</div><div class="status ${esc(v)}">${esc(v)}</div></div>`).join('');
-  const rows = backtests.results.map(x => `<tr><td>${esc(x.symbol)}</td><td>${esc(x.strategy_label || x.strategy)}</td><td class="status ${esc(x.status)}">${esc(x.status)}</td><td>${x.metrics ? `${(x.metrics.total_return * 100).toFixed(2)}% / 回撤 ${(x.metrics.max_drawdown * 100).toFixed(2)}%` : esc(x.reason)}</td></tr>`).join('');
-  document.querySelector('#backtests').innerHTML = `<table><thead><tr><th>标的</th><th>策略</th><th>状态</th><th>结果</th></tr></thead><tbody>${rows}</tbody></table>`;
-  document.querySelector('#shadow').innerHTML = `<table><thead><tr><th>标的</th><th>总体</th><th>S1</th><th>S2</th><th>S3</th><th>S4</th></tr></thead><tbody>${shadow.results.map(x => `<tr><td>${esc(x.symbol)}</td><td class="status ${esc(x.status)}">${esc(x.status)}</td>${['S1','S2','S3','S4'].map(k => `<td class="status ${esc(x.stages[k].status)}">${esc(x.stages[k].status)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
-  const rx = risk.risk_xray;
-  document.querySelector('#risk').innerHTML = `<p>参考组合为 VOO 35%、QQQM 35%、NVDA 15%、GOOGL 15%。共同交易日 ${esc(rx.inputs.aligned_days)}。</p><table><tbody><tr><th>HHI</th><td>${rx.concentration.hhi}</td></tr><tr><th>有效持仓数</th><td>${rx.concentration.effective_n.toFixed(2)}</td></tr><tr><th>年化波动</th><td>${(rx.volatility.annualized_vol * 100).toFixed(2)}%</td></tr><tr><th>最大回撤</th><td>${(rx.drawdown.max_drawdown * 100).toFixed(2)}%</td></tr></tbody></table><p class="muted">ETF 底层成分穿透和 ETF 重叠分析仍为 NOT VERIFIED。</p>`;
-}).catch(err => {
-  document.querySelector('#cards').innerHTML = `<div class="card"><span class="status FAIL">读取失败</span><p>${esc(err.message)}</p></div>`;
+const unknown = 'UNKNOWN';
+const select = id => document.getElementById(id);
+const get = async path => {
+  const response = await fetch(path, {cache: 'no-store'});
+  return response.ok ? response.json() : null;
+};
+const esc = value => String(value ?? unknown).replace(/[&<>"']/g,
+  char => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[char]));
+const pct = value => Number.isFinite(value) ? (value * 100).toFixed(2) + '%' : unknown;
+const decimal = value => Number.isFinite(value) ? value.toFixed(2) : unknown;
+const rows = value => Array.isArray(value) ? value : [];
+function table(headers, data) {
+  const cells = list => list.map(value => '<td>' + esc(value) + '</td>').join('');
+  return '<table><thead><tr>' + headers.map(value => '<th>' + esc(value) + '</th>').join('') +
+    '</tr></thead><tbody>' + data.map(list => '<tr>' + cells(list) + '</tr>').join('') + '</tbody></table>';
+}
+function render(id, html) {
+  const node = select(id);
+  node.innerHTML = html;
+  node.dataset.ready = 'true';
+}
+async function research() {
+  const pointer = await get('../outputs/v1_1/latest.json');
+  const prefix = typeof pointer?.run_id === 'string' && /^[a-zA-Z0-9_-]+$/.test(pointer.run_id)
+    ? 'runs/' + pointer.run_id + '/' : '';
+  const path = pointer?.summary_path === prefix + 'summary.json' && prefix;
+  const base = '../outputs/v1_1/';
+  const summary = path ? await get(base + pointer.summary_path) : null;
+  if (!summary || summary.run_id !== pointer?.run_id ||
+      (pointer.generated_at && summary.generated_at !== pointer.generated_at) ||
+      (summary.report_version && pointer.report_version !== summary.report_version)) {
+    throw new Error('研究运行指针缺失或不一致');
+  }
+  const report = (spec, suffix) => spec?.path === prefix + suffix ? get(base + spec.path) : null;
+  const [backtests, shadow, risk] = await Promise.all([
+    report(summary.backtests, 'backtests/matrix.json'),
+    report(summary.shadow, 'shadow/shadow-report.json'),
+    report(summary.risk, 'risk/reference-risk.json'),
+  ]);
+  select('meta').textContent = '研究运行 ' + summary.run_id + ' · 版本 ' +
+    (summary.report_version || '历史报告') + ' · ' + (summary.generated_at || unknown);
+  const btRows = rows(backtests?.results);
+  render('cards', table(['总体状态', '数据质量', '回测条目', '参考风险'],
+    [[summary.status, summary.quality?.count, backtests ? btRows.length : unknown, risk?.status]]));
+  render('backtests', btRows.length ? table(['标的', '策略', '状态', '总收益 / 回撤'],
+    btRows.map(item => [item?.symbol, item?.strategy_label || item?.strategy, item?.status,
+      item?.metrics ? pct(item.metrics.total_return) + ' / ' + pct(item.metrics.max_drawdown) : item?.reason])) : unknown);
+  const stages = ['S1-A', 'S1-B', 'S2', 'S3', 'S4'];
+  const signals = rows(shadow?.results);
+  render('shadow', signals.length ? table(['标的', '总体', ...stages], signals.map(row =>
+    [row?.symbol, row?.status, ...stages.map(key => row?.stages?.[key]?.status)])) : unknown);
+  const rx = risk?.risk_xray;
+  render('risk', rx ? table(['指标', '结果'], [
+    ['共同交易日', rx.inputs?.aligned_days], ['HHI', rx.concentration?.hhi],
+    ['有效持仓数', decimal(rx.concentration?.effective_n)],
+    ['年化波动', pct(rx.volatility?.annualized_vol)], ['最大回撤', pct(rx.drawdown?.max_drawdown)],
+  ]) : unknown);
+}
+async function monitoring() {
+  const report = await get('../outputs/v1_2/latest.json');
+  if (report?.report_version !== '1.2' || !report?.run_id) {
+    render('monitor', '监控报告缺失或版本不匹配');
+    return;
+  }
+  const age = (Date.now() - Date.parse(report.at)) / 1000;
+  const healthy = Number.isFinite(age) && age >= 0 && age <= 180;
+  render('monitor', '<p>状态 ' + esc(healthy ? report.status : 'STALE') +
+    ' · 行情时间 ' + esc(report.latest_valid_quote_at) + ' · 运行 ' + esc(report.run_id) +
+    ' · 报告 ' + esc(report.report_version) + ' · 规则 ' + esc(report.rule_version) +
+    ' · ' + esc(report.mode) + ' · 正式规则 ' + esc(report.formal_rule_status) + '</p>' +
+    table(['标的', '当前快照', 'S1-A', 'S1-B', '日 K'], Object.entries(report.results || {}).map(([symbol, row]) =>
+      [symbol, row?.status, row?.stages?.['S1-A']?.status, row?.stages?.['S1-B']?.status,
+        report.daily?.[symbol]?.status])));
+}
+research().catch(error => {
+  select('meta').textContent = error.message;
+  for (const id of ['cards', 'backtests', 'shadow', 'risk']) render(id, unknown);
 });
+const refreshMonitor = () => monitoring().catch(() => render('monitor', unknown));
+refreshMonitor();
+setInterval(refreshMonitor, 45000);
 </script>
 </body>
 </html>

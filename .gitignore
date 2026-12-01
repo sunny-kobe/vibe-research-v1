@@ -8,3 +8,7 @@ outputs/v1_1/latest.json
 *.pyc
 Vibe-Research/
 .playwright-cli/
+
+.venv/
+outputs/v1_2/
+outputs/v1_1/.latest-*.json

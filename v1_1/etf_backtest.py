@@ -1,8 +1,4 @@
-"""A股 ETF / 美股 ETF 的最小可审计回测扩展。
-
-入口复用 Vibe-Research 的引擎、交易规则和指标，只替换 ETF 取数闸口。
-原版 A 股 ETF 闸口仍保持拒绝，避免改变上游行为。
-"""
+"""Standalone ETF pricing ledger for the Vibe Research extension."""
 
 from __future__ import annotations
 
@@ -12,30 +8,31 @@ import math
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict
 
-import numpy as np
 import pandas as pd
 
 from .data_quality import fetch_endpoint, read_raw_rows
+from .runtime import PRODUCT_ROOT, ROOT
+from v1_2.calendar import CN, completed_daily
+from v1_2.market import quote_quality, tencent_quotes
+from v1_2.strategy import round_tick
 
 
-PRODUCT_ROOT = Path(__file__).resolve().parents[1] / "installed" / "VibeResearch-2.2.8-mac-arm64"
 sys.path.insert(0, str(PRODUCT_ROOT))
 
-from backtest.engines.china_a import ChinaAEngine  # noqa: E402
-from backtest.engines.global_equity import GlobalEquityEngine  # noqa: E402
 from backtest.loader import SymbolProvenance  # noqa: E402
 from backtest.portfolio_perf import xirr  # noqa: E402
-from backtest.strategies import BuyAndHold  # noqa: E402
 
 
 ETF_UNIVERSE = {
     "563360": ("563360.SH", "CN", "A500ETF"),
     "159915": ("159915.SZ", "CN", "创业板ETF"),
     "512480": ("512480.SH", "CN", "半导体ETF"),
+    "520500": ("520500.SH", "CN", "恒生创新药ETF"),
     "159819": ("159819.SZ", "CN", "人工智能ETF"),
     "515880": ("515880.SH", "CN", "通信ETF"),
     "VOO": ("VOO", "US", "VOO"),
@@ -43,17 +40,11 @@ ETF_UNIVERSE = {
 }
 
 
-@dataclass
-class BacktestStatus:
-    strategy: str
-    status: str
-    reason: str | None = None
-
-
 class MemoryLoader:
     name = "vibe-v1.1"
 
-    def __init__(self, out_dir: Path):
+    def __init__(self, out_dir: Path, daily_range=None):
+        self.daily_range = daily_range or {}
         self.out_dir = Path(out_dir)
         self.provenance: Dict[str, SymbolProvenance] = {}
         self.failures: Dict[str, str] = {}
@@ -72,12 +63,12 @@ class MemoryLoader:
             return self._cache[code].copy()
         raw_refs: list[str] = []
         data_hash = ""
-        execution_status = "PASS"
+        execution_status = "NOT_VERIFIED" if code.endswith((".SH", ".SZ")) else "PASS"
         corporate_actions_status = "NOT_VERIFIED"
         if code.startswith("INDEX:"):
             raw = code.split(":", 1)[1]
-            qfq_result = fetch_endpoint("tx_kline", raw, {"period": "day", "adjust": "qfq", "count": 640}, self.out_dir / "benchmark" / "qfq")
-            raw_result = fetch_endpoint("tx_kline", raw, {"period": "day", "adjust": "", "count": 640}, self.out_dir / "benchmark" / "raw")
+            qfq_result = fetch_endpoint("tx_kline", raw, {"period": "day", "adjust": "qfq", "count": 640, **self.daily_range}, self.out_dir / "benchmark" / "qfq")
+            raw_result = fetch_endpoint("tx_kline", raw, {"period": "day", "adjust": "", "count": 640, **self.daily_range}, self.out_dir / "benchmark" / "raw")
             qfq_rows = read_raw_rows(qfq_result)
             raw_rows = read_raw_rows(raw_result)
             if not qfq_rows or not raw_rows:
@@ -89,8 +80,8 @@ class MemoryLoader:
             market = "a_share"
         elif code.endswith((".SH", ".SZ")):
             raw = code.split(".", 1)[0]
-            qfq_result = fetch_endpoint("tx_kline", raw, {"period": "day", "adjust": "qfq", "count": 640}, self.out_dir / code.replace(".", "_") / "qfq")
-            raw_result = fetch_endpoint("tx_kline", raw, {"period": "day", "adjust": "", "count": 640}, self.out_dir / code.replace(".", "_") / "raw")
+            qfq_result = fetch_endpoint("tx_kline", raw, {"period": "day", "adjust": "qfq", "count": 640, **self.daily_range}, self.out_dir / code.replace(".", "_") / "qfq")
+            raw_result = fetch_endpoint("tx_kline", raw, {"period": "day", "adjust": "", "count": 640, **self.daily_range}, self.out_dir / code.replace(".", "_") / "raw")
             qfq_rows = read_raw_rows(qfq_result)
             raw_rows = read_raw_rows(raw_result)
             if not qfq_rows or not raw_rows:
@@ -126,7 +117,28 @@ class MemoryLoader:
         is_a_share = code.endswith((".SH", ".SZ")) or code.startswith("INDEX:")
         if is_a_share:
             df = build_a_share_frame(qfq_rows, raw_rows)
-            data_hash = _hash_rows(qfq_rows, raw_rows)
+            now = datetime.now(timezone.utc)
+            latest_day = df.index[-1].date() if not df.empty else None
+            if latest_day and latest_day >= now.astimezone(CN).date() and not code.startswith("INDEX:"):
+                symbol = self._cn_symbol(code)
+                try:
+                    snapshots, raw_quote = tencent_quotes([symbol])
+                    current = snapshots[symbol]
+                    quote_ok = quote_quality(current, symbol, datetime.now(timezone.utc), 90, "close")["status"] == "PASS"
+                    if (quote_ok and current.at.date() == latest_day
+                            and abs(current.price - df.iloc[-1]["close"]) < 0.0005):
+                        raw_path = self.out_dir / code.replace(".", "_") / "closing-quote.txt"
+                        raw_path.parent.mkdir(parents=True, exist_ok=True)
+                        raw_path.write_text(raw_quote, encoding="utf-8")
+                        raw_refs.append(str(raw_path))
+                        df.loc[df.index[-1], ["pre_close", "raw_pre_close", "reference_verified",
+                                              "limit_up", "limit_down"]] = [
+                            current.reference, current.reference, True, current.upper, current.lower]
+                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                    pass
+                if not completed_daily(latest_day, now, bool(df.iloc[-1]["reference_verified"])):
+                    df = df.iloc[:-1]
+            data_hash = _hash_frame(df)
         else:
             df = pd.DataFrame(rows)
         if df.empty:
@@ -151,7 +163,6 @@ class MemoryLoader:
             df["raw_open"] = df["open"]
             df["raw_pre_close"] = df["pre_close"]
         df["trade_date"] = df.index
-        df = df.loc[:, ["open", "high", "low", "close", "volume", "pre_close", "raw_open", "raw_pre_close", "trade_date", "technical_open", "technical_high", "technical_low", "technical_close", "adjustment_factor"] if "adjustment_factor" in df else ["open", "high", "low", "close", "volume", "pre_close", "raw_open", "raw_pre_close", "trade_date", "technical_open", "technical_high", "technical_low", "technical_close"]]
         self._cache[key] = df
         self.provenance[key] = SymbolProvenance(
             code=key, market=market, endpoint=endpoint, rows=len(df),
@@ -183,57 +194,6 @@ class MemoryLoader:
         return out
 
 
-class MonthlyDCA:
-    name = "每月定投（现金预置）"
-
-    def generate(self, data_map):
-        out = {}
-        for code, df in data_map.items():
-            months = pd.Series(df.index.to_period("M"), index=df.index)
-            firsts = ~months.duplicated()
-            steps = firsts.cumsum().astype(float)
-            out[code] = (steps / max(float(steps.iloc[-1]), 1.0)).clip(0, 1)
-        return out
-
-
-class StagedLumpSum:
-    name = "一次性资金分六批投入"
-
-    def generate(self, data_map):
-        out = {}
-        for code, df in data_map.items():
-            n = len(df)
-            if n == 0:
-                out[code] = pd.Series(dtype=float)
-                continue
-            tranche = max(1, math.ceil(n / 6))
-            steps = pd.Series(np.minimum(np.arange(n) // tranche + 1, 6) / 6.0, index=df.index)
-            out[code] = steps
-        return out
-
-
-class MA200:
-    name = "MA200 趋势过滤"
-    warmup_bars = 200
-
-    def generate(self, data_map):
-        out = {}
-        for code, df in data_map.items():
-            technical = df.get("technical_close", df["close"])
-            ma = technical.rolling(200, min_periods=200).mean()
-            out[code] = (technical > ma).astype(float).fillna(0.0)
-        return out
-
-
-def _config(codes: list[str], start: str, end: str, market: str, cash: float, benchmark: str | None, position_adjustment: str) -> dict[str, Any]:
-    return {
-        "codes": codes, "start_date": start, "end_date": end, "interval": "1D",
-        "initial_cash": cash, "position_adjustment": position_adjustment, "source": "vibe-v1.1",
-        "benchmark": benchmark, "validation": {"bootstrap": {"n_bootstrap": 300, "confidence": 0.95, "seed": 42}, "walk_forward": {"n_windows": 5}},
-        "market": market,
-    }
-
-
 def calculate_xirr(flows: list[tuple[date, float]]) -> float | None:
     try:
         return xirr(flows)
@@ -243,61 +203,153 @@ def calculate_xirr(flows: list[tuple[date, float]]) -> float | None:
 
 def build_cash_flow_schedule(index: pd.DatetimeIndex, model: str, amount: float) -> list[tuple[date, float]]:
     dates = pd.DatetimeIndex(index).sort_values()
-    if len(dates) == 0 or amount <= 0:
+    if not len(dates) or not math.isfinite(amount) or amount <= 0:
         return []
+    months = dates.to_period("M")
+    firsts = dates[~months.duplicated()]
     if model == "monthly_external":
-        month = pd.Series(dates.to_period("M"), index=dates)
-        return [(stamp.date(), -float(amount)) for stamp in dates[~month.duplicated()]]
+        return [(stamp.date(), -amount) for stamp in firsts]
     if model == "six_batches":
-        positions = np.linspace(0, len(dates) - 1, 6, dtype=int)
-        return [(dates[int(pos)].date(), -float(amount) / 6.0) for pos in positions]
-    if model == "prefunded":
-        return [(dates[0].date(), -float(amount))]
+        scheduled = dates[:120:20]
+        return [(stamp.date(), -amount / 6) for stamp in scheduled]
+    if model in {"buy_hold", "prefunded", "ma200"}:
+        return [(dates[0].date(), -amount)]
     raise ValueError(f"unknown cash flow model: {model}")
 
 
-def simulate_cash_flow_model(df: pd.DataFrame, model: str, amount: float, cash_rate: float = 0.0, market: str = "US") -> dict[str, Any]:
-    schedule = build_cash_flow_schedule(pd.DatetimeIndex(df.index), model, amount)
-    flow_map = {d: v for d, v in schedule}
-    shares = 0.0
-    cash = 0.0
-    fees = 0.0
-    idle_start = 0.0
-    last_day = None
-    deploy_dates = [d for d, _ in schedule] if model != "prefunded" else [df.index[int(pos)].date() for pos in np.linspace(0, len(df) - 1, 6, dtype=int)]
-    deploy_set = set(deploy_dates)
+@dataclass(frozen=True)
+class TradingRules:
+    lot: int
+    tick: float
+    commission: float
+    minimum: float
+    sell_tax: float = 0.0
+    limit: float | None = None
+
+    def fee(self, notional, side):
+        return max(self.minimum, notional * self.commission) + (notional * self.sell_tax if side == "SELL" else 0)
+
+    def quantity(self, budget, price):
+        affordable = max(0, min((budget - self.minimum) / price, budget / (price * (1 + self.commission))))
+        return math.floor(affordable / self.lot) * self.lot if self.lot else affordable
+
+
+def trading_rules(market, instrument_type, symbol=None):
+    if market == "US" and instrument_type in {"etf", "stock"}:
+        return TradingRules(0, .01, 0, 0)
+    if market == "CN" and instrument_type == "etf":
+        return TradingRules(100, .001, .00025, 5, limit={
+            "159915": .20, "159819": .20, "512480": .10, "515880": .10,
+            "563360": .10, "520500": .10,
+        }.get(symbol))
+    if market == "CN" and instrument_type == "stock" and symbol == "601899":
+        return TradingRules(100, .01, .00025, 5, .0005, .10)
+    raise ValueError("unverified market and instrument type")
+
+
+def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
+                             instrument_type="etf", symbol=None, start=None):
+    full = df.sort_index()
+    if full.empty or full.index.has_duplicates or not math.isfinite(cash_rate) or cash_rate <= -1:
+        raise ValueError("invalid price series or cash rate")
+    ma = full.get("technical_close", full["close"]).rolling(200, min_periods=200).mean()
+    trend = (full.get("technical_close", full["close"]) > ma).where(ma.notna()).shift(1)
+    rows = full.loc[str(start):] if start is not None else full
+    schedule = build_cash_flow_schedule(rows.index, model, amount)
+    if not schedule:
+        raise ValueError("empty evaluation window or invalid contribution")
+    contributions = {day: -value for day, value in schedule}
+    deploy = dict(build_cash_flow_schedule(rows.index, "six_batches", amount)) if model == "prefunded" else {}
+    rules = trading_rules(market, instrument_type, symbol)
+    if model == "ma200" and pd.isna(trend.loc[rows.index[0]]):
+        return {"model": model, "status": "NOT_VERIFIED", "reason": "MA200_WARMUP_MISSING"}
+    cash = shares = fees = cash_yield = units = 0.0
+    equity, trades, blocked = [], [], []
     pending = 0.0
-    for stamp, row in df.iterrows():
+    holding_target = None
+    last_day = None
+    nav, high_water, drawdown = 1.0, 1.0, 0.0
+    for stamp, row in rows.iterrows():
         day = stamp.date()
-        if last_day is not None and cash_rate and cash:
-            cash *= (1.0 + cash_rate) ** ((day - last_day).days / 365.0)
-        if day in flow_map:
-            cash += -flow_map[day]
-        if model == "prefunded" and day == schedule[0][0]:
-            pending = cash
-        if model == "prefunded" and day in deploy_set:
-            target = pending / max(1, len(deploy_set))
+        opened, closed = float(row["open"]), float(row["close"])
+        if not all(math.isfinite(price) and price > 0 for price in (opened, closed)):
+            raise ValueError("invalid OHLC price")
+        if last_day is not None:
+            interest = cash * ((1 + cash_rate) ** ((day - last_day).days / 365) - 1)
+            cash += interest
+            cash_yield += interest
+        contribution = contributions.get(day, 0.0)
+        if contribution:
+            units += contribution / nav
+            cash += contribution
+        if model in {"buy_hold", "monthly_external", "six_batches"}:
+            pending += contribution
         elif model == "prefunded":
-            target = 0.0
+            pending -= deploy.get(day, 0.0)
         else:
-            target = cash
-        if target > 0:
-            price = float(row["open"])
+            desired = trend.loc[stamp]
+            if not pd.isna(desired):
+                holding_target = bool(desired)
+            pending = cash if holding_target else 0
+        side = "SELL" if model == "ma200" and holding_target is False and shares else "BUY"
+        quantity = shares if side == "SELL" else rules.quantity(min(pending, cash), opened)
+        if quantity > 1e-10:
+            reason = None
             if market == "CN":
-                quantity = int(target / price / 100) * 100
+                reference = float(row.get("raw_pre_close", math.nan))
+                verified = row.get("reference_verified", False)
+                if pd.isna(verified) or not verified or rules.limit is None or not math.isfinite(reference) or reference <= 0:
+                    reason = "EXCHANGE_REFERENCE_NOT_VERIFIED"
+                elif abs(round_tick(opened, rules.tick) - opened) > 1e-8:
+                    reason = "INVALID_TICK"
+                else:
+                    upper, lower = (round_tick(Decimal(str(reference)) * (1 + Decimal(str(offset))), rules.tick)
+                                    for offset in (rules.limit, -rules.limit))
+                    supplied = (row.get("limit_up", math.nan), row.get("limit_down", math.nan))
+                    if all(pd.notna(value) for value in supplied) and (upper, lower) != supplied:
+                        reason = "LIMIT_MISMATCH"
+                    elif not lower <= opened <= upper or (side == "BUY" and opened == upper) or (
+                            side == "SELL" and opened == lower):
+                        reason = "LIMIT_OR_UNFILLABLE"
+            if reason:
+                blocked.append({"date": day.isoformat(), "side": side, "reason": reason})
             else:
-                quantity = target / price
-            if quantity > 0:
-                notional = quantity * price
-                fees += max(5.0, notional * 0.00025) if quantity >= 100 and quantity == int(quantity / 100) * 100 else 0.0
-                cash -= notional + fees
-                shares += quantity
-        if last_day is None:
-            idle_start = cash
+                notional = quantity * opened
+                fee = rules.fee(notional, side)
+                if side == "BUY":
+                    debit = notional + fee
+                    if debit > cash + 1e-8:
+                        raise ArithmeticError("trade exceeds unlevered cash")
+                    cash = max(0.0, cash - debit)
+                    pending = max(0.0, pending - debit)
+                    shares += quantity
+                elif notional - fee + cash >= 0:
+                    cash += notional - fee
+                    shares = 0.0
+                else:
+                    blocked.append({"date": day.isoformat(), "side": side, "reason": "SALE_FEE_EXCEEDS_CASH"})
+                    fee = 0.0
+                    quantity = 0.0
+                if quantity:
+                    fees += fee
+                    trades.append({"date": day.isoformat(), "side": side, "quantity": quantity,
+                                   "price": opened, "fee": fee, "cash_after": cash})
+        value = cash + shares * closed
+        nav = value / units
+        high_water = max(high_water, nav)
+        drawdown = min(drawdown, nav / high_water - 1)
+        equity.append({"date": day.isoformat(), "cash": cash, "shares": shares, "close": closed,
+                       "value": value, "unit_nav": nav, "contribution": contribution})
         last_day = day
-    final_value = cash + shares * float(df["close"].iloc[-1])
-    flows = list(schedule) + [(df.index[-1].date(), final_value)]
-    return {"model": model, "cash_flows": [{"date": d.isoformat(), "amount": round(v, 6)} for d, v in schedule], "final_value": final_value, "fees": fees, "idle_cash_return": max(0.0, cash - idle_start), "xirr": calculate_xirr(flows), "status": "PASS"}
+    final_value = equity[-1]["value"]
+    flows = schedule + [(last_day, final_value)]
+    invested = sum(contributions.values())
+    return {"model": model, "cash_flows": [{"date": day.isoformat(), "amount": value} for day, value in flows],
+            "final_value": final_value, "invested": invested, "fees": fees, "idle_cash_return": cash_yield,
+            "xirr": calculate_xirr(flows) if last_day > schedule[0][0] else None,
+            "total_return": final_value / invested - 1, "max_drawdown": drawdown,
+            "trades": trades, "equity": equity, "blocked": blocked,
+            "status": "PARTIAL" if blocked else "PASS"}
 
 
 def build_a_share_frame(qfq_rows: list[dict[str, Any]], raw_rows: list[dict[str, Any]]) -> pd.DataFrame:
@@ -305,6 +357,8 @@ def build_a_share_frame(qfq_rows: list[dict[str, Any]], raw_rows: list[dict[str,
         result = pd.DataFrame(rows)
         result["date"] = pd.to_datetime(result["date"])
         result = result.set_index("date").sort_index()
+        if result.index.has_duplicates:
+            raise ValueError("duplicate daily bar")
         for col in ("open", "high", "low", "close", "volume"):
             result[col] = pd.to_numeric(result[col], errors="coerce")
         return result.dropna(subset=["open", "high", "low", "close"])
@@ -316,16 +370,18 @@ def build_a_share_frame(qfq_rows: list[dict[str, Any]], raw_rows: list[dict[str,
     result = execution.loc[common].copy()
     for col in ("technical_open", "technical_high", "technical_low", "technical_close"):
         result[col] = technical.loc[common, col]
-    result["pre_close"] = result["close"].shift(1)
+    verified = result.get("reference_verified", pd.Series(False, index=result.index)).eq(True)
+    reference = pd.to_numeric(result.get("reference_price", pd.Series(float("nan"), index=result.index)),
+                              errors="coerce")
+    result["reference_verified"] = verified & reference.gt(0)
+    result["pre_close"] = reference.where(result["reference_verified"])
+    for side in ("limit_up", "limit_down"):
+        if side not in result:
+            result[side] = float("nan")
     result["raw_open"] = result["open"]
     result["raw_pre_close"] = result["pre_close"]
     result["adjustment_factor"] = result["technical_close"] / result["close"]
     return result
-
-
-def _hash_rows(*rows: list[dict[str, Any]]) -> str:
-    payload = json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-    return hashlib.sha256(payload).hexdigest()
 
 
 def _hash_frame(frame: pd.DataFrame) -> str:
@@ -334,99 +390,55 @@ def _hash_frame(frame: pd.DataFrame) -> str:
 
 def _git_commit() -> str | None:
     try:
-        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=PRODUCT_ROOT.parent.parent, text=True).strip()
-    except Exception:
-        return None
-
-
-def _xirr_for_strategy(metrics: dict[str, Any], df: pd.DataFrame, strategy_name: str, cash: float) -> float | None:
-    end = df.index[-1].date()
-    if strategy_name == "买入持有":
-        flows = [(df.index[0].date(), -cash), (end, cash * (1 + float(metrics.get("total_return", 0.0))))]
-    else:
-        months = pd.Series(df.index.to_period("M"), index=df.index)
-        dates = list(df.index[~months.duplicated()])
-        contribution = cash / max(len(dates), 1)
-        flows = [(d.date(), -contribution) for d in dates]
-        flows.append((end, cash * (1 + float(metrics.get("total_return", 0.0)))))
-    try:
-        return calculate_xirr(flows)
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     except Exception:
         return None
 
 
 def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end: str = "2026-11-30",
-                 cash: float = 100_000.0, out_root: Path | None = None) -> dict[str, Any]:
-    if symbol not in ETF_UNIVERSE:
-        raise ValueError(f"不支持的 ETF: {symbol}")
+                 cash: float = 100_000.0, out_root: Path | None = None, *,
+                 loader: MemoryLoader | None = None) -> dict[str, Any]:
     code, market, label = ETF_UNIVERSE[symbol]
-    out_root = Path(out_root or ROOT / "work" / "v1_1_backtests") / f"{symbol}-{strategy_key}"
-    out_root.mkdir(parents=True, exist_ok=True)
-    loader = MemoryLoader(out_root / "data")
-    data = loader.fetch([code], start, end)
-    if code not in data:
-        return {"symbol": symbol, "strategy": strategy_key, "status": "FAIL", "reason": loader.failures.get(code), "provenance": {}}
-    df = data[code]
-    if len(df) < 240:
-        return {"symbol": symbol, "strategy": strategy_key, "status": "PARTIAL", "reason": f"仅 {len(df)} 根日线，低于波段最低样本 240 根", "provenance": asdict(loader.provenance[code])}
-    strategies = {
-        "buy_hold": BuyAndHold(), "monthly_dca": MonthlyDCA(),
-        "staged": StagedLumpSum(), "ma200": MA200(),
-    }
+    out = Path(out_root or ROOT / "work" / "v1_1_backtests") / f"{symbol}-{strategy_key}"
+    out.mkdir(parents=True, exist_ok=True)
+    models = {"buy_hold": "buy_hold", "monthly_dca": "monthly_external", "staged": "six_batches",
+              "prefunded": "prefunded", "ma200": "ma200"}
+    base = {"symbol": symbol, "label": label, "code": code, "market": market, "strategy": strategy_key}
     if strategy_key in {"valuation_percentile", "valuation_trend"}:
-        return {"symbol": symbol, "strategy": strategy_key, "status": "NOT_VERIFIED", "reason": "现有端点没有 ETF 历史估值序列，不能用价格分位替代估值分位", "provenance": asdict(loader.provenance[code])}
-    adjustment = "rebalance" if strategy_key in {"monthly_dca", "staged"} else "hold"
-    strategy = strategies.get(strategy_key)
-    if strategy is None and strategy_key == "prefunded":
-        result = {"symbol": symbol, "label": label, "code": code, "market": market, "strategy": strategy_key,
-                  "strategy_label": "初始资金预置后分期投入", "status": "PARTIAL",
-                  "cashflow": simulate_cash_flow_model(df, "prefunded", cash, cash_rate=0.02, market=market),
-                  "provenance": asdict(loader.provenance[code]), "metadata": loader.metadata.get(code, {})}
-        return result
-    if strategy is None:
-        raise ValueError(f"不支持的策略: {strategy_key}")
-    engine_config = {"initial_cash": cash, "position_adjustment": adjustment}
-    engine = ChinaAEngine(engine_config) if market == "CN" else GlobalEquityEngine(engine_config, market="us")
-    config = _config([code], start, end, market, cash, "INDEX:sh000300" if market == "CN" else "INDEX:SPY", adjustment)
-    try:
-        metrics = engine.run_backtest(config=config, loader=loader, signal_engine=strategy,
-                                      run_dir=out_root, bars_per_year=252)
-    except Exception as exc:
-        return {"symbol": symbol, "strategy": strategy_key, "status": "FAIL", "reason": f"{type(exc).__name__}: {exc}", "provenance": asdict(loader.provenance[code])}
-    metrics["xirr"] = _xirr_for_strategy(metrics, df, getattr(strategy, "name", ""), cash)
-    if strategy_key == "monthly_dca":
-        cashflow = simulate_cash_flow_model(df, "monthly_external", cash, market=market)
-        metrics["xirr"] = cashflow["xirr"]
-    elif strategy_key == "staged":
-        cashflow = simulate_cash_flow_model(df, "six_batches", cash, market=market)
-    else:
-        cashflow = None
-    metadata = loader.metadata.get(code, {})
-    result_status = "PARTIAL" if metadata.get("corporate_actions_status") == "NOT_VERIFIED" else "PASS"
-    result = {
-        "symbol": symbol, "label": label, "code": code, "market": market,
-        "strategy": strategy_key, "strategy_label": getattr(strategy, "name", strategy_key),
-        "status": result_status, "metrics": metrics,
-        "provenance": asdict(loader.provenance[code]),
-        "metadata": metadata,
-        "cashflow": cashflow,
-        "run_card": {"symbol": symbol, "code": code, "start": start, "end": end, "frequency": "1D", "adjustment": "qfq_indicators_raw_execution" if market == "CN" else "Yahoo OHLC", "parameters": {"strategy": strategy_key, "initial_cash": cash, "position_adjustment": adjustment}, "transaction_costs": "ChinaAEngine" if market == "CN" else "GlobalEquityEngine", "engine_version": "Vibe-Research 2.2.8 + V1.1.1", "code_commit": _git_commit(), "data_hash": metadata.get("data_hash"), "status": result_status},
-        "limitations": [
-            "A股使用腾讯前复权价格，涨跌停判断使用复权前收的近似值",
-            "现金分红、分红再投资和现金收益没有独立数据端点，结果是价格口径",
-            "历史 ETF 成分变化和历史估值分位未接入",
-            "定投与分批投入模型把现金预置在初始资金中，XIRR 仅作为现金流近似",
-        ],
+        return base | {"status": "NOT_VERIFIED", "reason": "缺少 ETF 历史估值序列"}
+    history_start = (pd.Timestamp(start) - pd.Timedelta(days=450)).date().isoformat() if strategy_key == "ma200" else start
+    loader = loader or MemoryLoader(out / "data", {"start": history_start, "end": end})
+    df = loader.fetch([code], history_start, end).get(code)
+    if df is None or df.loc[start:end].empty:
+        return base | {"status": "FAIL", "reason": loader.failures.get(code) or "回测区间无日线"}
+    ledger = simulate_cash_flow_model(df, models[strategy_key], cash, market=market, symbol=symbol, start=start)
+    names = ("total_return", "xirr", "max_drawdown", "fees", "final_value")
+    metrics = {name: ledger[name] for name in names} if all(name in ledger for name in names) else None
+    if market == "CN" and ledger.get("trades") == [] and ledger.get("blocked"):
+        metrics = None
+    metadata = loader.metadata[code]
+    status = "PARTIAL" if ledger["status"] == "PASS" else ledger["status"]
+    result = base | {
+        "status": status, "reason": ledger.get("reason") or ("未核验历史实际参考价，无法撮合" if metrics is None else None),
+        "metrics": metrics, "ledger": ledger, "provenance": asdict(loader.provenance[code]), "metadata": metadata,
+        "run_card": {"engine_version": "V1.2-ledger-1", "code_commit": _git_commit(), "data_hash": metadata["data_hash"],
+                     "start": start, "end": end, "amount": cash, "model": models[strategy_key],
+                     "costs": asdict(trading_rules(market, "etf", symbol))},
+        "limitations": ["价格口径，分红、拆合股及再投资未记账", "佣金为示例费率",
+                        "无队列和成交量冲击模型", "每月定投金额按每月计，其余模型为总资金"],
     }
-    (out_root / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
+    (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2, default=str) + "\n",
+                                     encoding="utf-8")
     return result
 
 
 def run_matrix(symbols: list[str], strategies: list[str], out_root: Path | None = None) -> dict[str, Any]:
     results = []
     for symbol in symbols:
+        loader = MemoryLoader(Path(out_root or ROOT / "work" / "v1_1_backtests") / "data" / symbol,
+                              {"start": "2023-01-07" if "ma200" in strategies else "2024-04-01", "end": "2026-11-30"})
         for strategy in strategies:
-            results.append(run_backtest(symbol, strategy, out_root=out_root))
+            results.append(run_backtest(symbol, strategy, out_root=out_root, loader=loader))
     payload = {"generated_at": pd.Timestamp.utcnow().isoformat(), "results": results}
     path = Path(out_root or ROOT / "work" / "v1_1_backtests") / "matrix.json"
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,4 +1,4 @@
-"""V3.2 进场规则的只读 Shadow Mode 评估。
+"""V3.5 目标的收盘研究诊断，V1.2 Worker 负责实时 S1。
 
 S2-S4 使用完整日 K。S1 需要分钟量价、市场广度和核心权重承接，
 缺任一项就保留缺口，不生成确定提醒。
@@ -15,14 +15,18 @@ from typing import Any
 import pandas as pd
 
 from .data_quality import fetch_endpoint, read_raw_rows
+from v1_2.calendar import CN, completed_daily
+from v1_2.market import quote_quality, tencent_quotes
+from v1_2.strategy import load_config
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CANDIDATES = ["563360", "159915", "512480", "159819", "515880", "601899"]
+CONFIG = load_config()
+CANDIDATES = list(CONFIG["universe"])
 
 
 def _daily(symbol: str, out_root: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
-    r = fetch_endpoint("tx_kline", symbol, {"period": "day", "count": 640}, out_root / symbol / "daily")
+    r = fetch_endpoint("tx_kline", symbol, {"period": "day", "count": 640, "adjust": ""}, out_root / symbol / "daily")
     rows = read_raw_rows(r)
     df = pd.DataFrame(rows)
     if df.empty:
@@ -34,38 +38,37 @@ def _daily(symbol: str, out_root: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
 
 
 def _intraday(symbol: str, out_root: Path) -> tuple[pd.DataFrame, dict[str, Any]]:
-    r = fetch_endpoint("tx_kline", symbol, {"period": "m15", "count": 640}, out_root / symbol / "intraday")
+    r = fetch_endpoint("tx_kline", symbol, {"period": "m5", "count": 240}, out_root / symbol / "intraday")
     rows = read_raw_rows(r)
     df = pd.DataFrame(rows)
     if df.empty:
         return df, r
-    df["date"] = pd.to_datetime(df["date"])
+    field = "datetime" if "datetime" in df else "date"
+    if field not in df:
+        return pd.DataFrame(), r
+    df["date"] = pd.to_datetime(df[field].astype(str), format="mixed", errors="coerce")
+    compact = df[field].astype(str).str.fullmatch(r"\d{12}")
+    df.loc[compact, "date"] = pd.to_datetime(df.loc[compact, field], format="%Y%m%d%H%M", errors="coerce")
     for c in ("open", "high", "low", "close", "volume"):
         df[c] = pd.to_numeric(df[c], errors="coerce")
-    return df.dropna(subset=["close"]).sort_values("date").set_index("date"), r
-
-
-def _condition(ok: bool | None, detail: str) -> dict[str, Any]:
-    return {"status": "PASS" if ok is True else "FAIL" if ok is False else "UNKNOWN", "detail": detail}
+    return df.dropna(subset=["date", "close"]).sort_values("date").set_index("date"), r
 
 
 def _unknown_stage(detail: str, missing: list[str] | None = None) -> dict[str, Any]:
     return {"status": "UNKNOWN", "detail": detail, "conditions": [], "unmet_conditions": missing or [], "signal": "UNKNOWN", "risk_review": "UNKNOWN", "buy_permission": "UNKNOWN"}
 
 
-def evaluate_daily_frame(symbol: str, daily: pd.DataFrame, intraday: pd.DataFrame, *, as_of: pd.Timestamp | None = None) -> dict[str, Any]:
-    now = as_of or pd.Timestamp.now(tz="Asia/Shanghai")
-    if getattr(now, "tzinfo", None) is not None:
-        now_date = now.tz_convert("Asia/Shanghai").date()
-    else:
-        now_date = now.date()
-    if daily.empty:
-        unknown = {key: _unknown_stage("没有日 K 数据", ["daily_kline"]) for key in ("S2", "S3", "S4")}
-        return {"symbol": symbol, "rule_version": "V3.2", "stages": {**unknown, "S1": {"status": "UNKNOWN", "detail": "没有分钟 K 数据", "conditions": [], "unmet_conditions": ["minute_price", "minute_volume", "market_breadth"], "signal": "UNKNOWN", "risk_review": "UNKNOWN", "buy_permission": "UNKNOWN"}}}
-    last_date = pd.Timestamp(daily.index[-1]).date()
-    complete = last_date < now_date
+def evaluate_daily_frame(symbol: str, daily: pd.DataFrame, intraday: pd.DataFrame, *,
+                         as_of: pd.Timestamp | None = None, close_confirmed=False) -> dict[str, Any]:
+    now = as_of if as_of is not None else pd.Timestamp.now(tz=CN)
+    if now.tzinfo is None:
+        now = now.tz_localize(CN)
+    daily = daily.sort_index()
+    last_date = daily.index[-1].date() if not daily.empty else None
+    complete = bool(last_date and completed_daily(last_date, now.to_pydatetime(), close_confirmed))
     if not complete:
-        stages = {key: _unknown_stage("最新日 K 与当前日期相同，尚未确认收盘", ["completed_daily_kline"]) for key in ("S2", "S3", "S4")}
+        stages = {key: _unknown_stage("最新日 K 尚未确认完成", ["completed_daily_kline"])
+                  for key in ("S2", "S3", "S4")}
     elif len(daily) < 60:
         stages = {key: _unknown_stage(f"完整日 K 只有 {len(daily)} 根", ["minimum_daily_history"]) for key in ("S2", "S3", "S4")}
     else:
@@ -85,36 +88,42 @@ def evaluate_daily_frame(symbol: str, daily: pd.DataFrame, intraday: pd.DataFram
         ma60_up = bool(ma60.iloc[-1] >= ma60.iloc[-11])
         s4_core = bool(ma60_up and close_last >= ma60.iloc[-1] and higher_highs)
         stages["S4"] = {"status": "PARTIAL" if s4_core else "FAIL", "detail": "价格条件通过，但盈利与估值反证缺失", "conditions": ["completed_daily_kline", "ma60_not_worsening", "breakout_continuation", "earnings_counter_evidence", "valuation_counter_evidence"], "unmet_conditions": [] if s4_core else ["ma60_or_breakout"], "signal": "TRIGGERED" if s4_core else "NO_SIGNAL", "risk_review": "UNKNOWN", "buy_permission": "UNKNOWN"}
-    if intraday.empty:
-        s1a = {"status": "UNKNOWN", "detail": "分钟级数据缺失", "conditions": ["minute_price", "minute_volume", "market_breadth", "industry_volume_confirmation", "core_weight_absorption"], "unmet_conditions": ["minute_price", "minute_volume", "market_breadth", "industry_volume_confirmation", "core_weight_absorption"], "signal": "UNKNOWN", "risk_review": "UNKNOWN", "buy_permission": "UNKNOWN"}
-        s1b = dict(s1a)
-    else:
-        last = intraday.tail(32)
-        support = float(last["low"].quantile(0.25))
-        pressure = float(last["high"].quantile(0.75))
-        current = float(last["close"].iloc[-1])
-        reclaim = current >= pressure * 0.995
-        pullback = current >= support and current <= pressure * 1.01
-        missing = ["market_breadth", "industry_volume_confirmation", "core_weight_absorption"]
-        common = {"conditions": ["minute_price", "minute_volume", *missing], "unmet_conditions": missing, "signal": "UNKNOWN", "risk_review": "UNKNOWN", "buy_permission": "UNKNOWN", "local_price_structure": {"support": support, "pressure": pressure, "current": current}}
-        s1a = {"status": "UNKNOWN", "detail": "S1-A 价格结构满足候选条件，但承接数据缺失", "price_path": "S1-A 缩量回踩支撑并形成更高低点或收复分时压力", **common}
-        s1b = {"status": "UNKNOWN", "detail": "S1-B 价格结构满足候选条件，但承接数据缺失", "price_path": "S1-B 突破压力后窄幅整理或浅回踩再走强", **common}
-        s1a["price_condition"] = pullback
-        s1b["price_condition"] = reclaim
-    return {"symbol": symbol, "rule_version": "V3.2", "stages": {"S1-A": s1a, "S1-B": s1b, **stages}, "daily_complete": complete, "latest_daily_date": str(last_date), "funding": {"S1": {"cap": 5000, "planned_amount": None, "status": "UNKNOWN"}, "S2-S4": {"planned_amount": None, "status": "UNKNOWN"}}, "mode": "shadow", "notification": "suppressed_shadow_mode"}
+    s1 = {key: _unknown_stage("实时 S1 由 V1.2 Worker 处理", ["live_monitor"])
+          for key in ("S1-A", "S1-B")}
+    for stage in stages.values():
+        if stage["status"] != "UNKNOWN":
+            stage["legacy_price_diagnostic"] = stage["signal"]
+            stage["status"] = stage["signal"] = "NOT_VERIFIED"
+    return {"symbol": symbol, "rule_version": CONFIG["rule_version"], "stages": {**s1, **stages},
+            "daily_complete": complete, "latest_daily_date": str(last_date),
+            "funding": {"S1": {"cap": CONFIG["stage_caps_cny"]["S1"], "status": "UNKNOWN"}},
+            "mode": "shadow", "notification": "suppressed_shadow_mode"}
 
 
 def evaluate(symbol: str, out_root: Path) -> dict[str, Any]:
     daily, daily_result = _daily(symbol, out_root)
     intraday, intraday_result = _intraday(symbol, out_root)
-    evaluated = evaluate_daily_frame(symbol, daily, intraday)
+    confirmed = False
+    now = datetime.now(timezone.utc)
+    today = now.astimezone(CN).date()
+    if not daily.empty and daily.index[-1].date() == today:
+        key = CONFIG["universe"][symbol]["exchange"] + symbol
+        try:
+            snapshots, raw = tencent_quotes([key])
+            quote = snapshots[key]
+            confirmed = (quote_quality(quote, key, datetime.now(timezone.utc), 90, "close")["status"] == "PASS"
+                         and abs(quote.price - daily.iloc[-1]["close"]) < 0.0005)
+            (out_root / symbol / "closing-quote.txt").write_text(raw, encoding="utf-8")
+        except (OSError, TypeError, KeyError, ValueError, AttributeError):
+            pass
+    evaluated = evaluate_daily_frame(symbol, daily, intraday, close_confirmed=confirmed)
     result = {
-        "symbol": symbol, "rule_version": "V3.2", "mode": "shadow", "generated_at": datetime.now(timezone.utc).isoformat(),
+        "symbol": symbol, "rule_version": CONFIG["rule_version"], "mode": "shadow", "generated_at": datetime.now(timezone.utc).isoformat(),
         "status": "PARTIAL", "stages": evaluated["stages"], "daily_complete": evaluated.get("daily_complete"), "latest_daily_date": evaluated.get("latest_daily_date"), "funding": evaluated.get("funding"),
         "data": {"daily_rows": len(daily), "daily_source": daily_result.get("envelope", {}).get("primary_source"), "daily_fetched_at": daily_result.get("envelope", {}).get("fetched_at"), "intraday_rows": len(intraday), "intraday_source": intraday_result.get("envelope", {}).get("primary_source")},
-        "legacy_v32": {"status": "NOT_VERIFIED", "detail": "审计未找到可机器读取的原正式 V3.2 判断快照，当前只记录扩展规则结果"},
+        "formal_rules": {"status": CONFIG["formal_rule_status"]},
         "notification": "suppressed_shadow_mode",
-        "limits": ["S1-S4 不生成交易指令", "S2-S4 只使用已完成日 K", "金额仅做上限状态检查，不替用户确认 S2-S4 金额", "信号触发、风险审核和买入许可分开记录", "旧 V3.2 结果没有可比快照，因此没有伪造差异"],
+        "limits": ["S1-S4 不生成交易指令", "S2-S4 只使用已完成日 K", "金额仅做上限状态检查，不替用户确认 S2-S4 金额", "信号触发、风险审核和买入许可分开记录", "S2–S4 价格诊断尚未逐条核对正式规则"],
     }
     return result
 
@@ -122,7 +131,7 @@ def evaluate(symbol: str, out_root: Path) -> dict[str, Any]:
 def run_shadow(symbols: list[str] | None = None, out_root: Path | None = None) -> dict[str, Any]:
     out_root = Path(out_root or ROOT / "work" / "v1_1_shadow")
     results = [evaluate(s, out_root) for s in (symbols or CANDIDATES)]
-    payload = {"generated_at": datetime.now(timezone.utc).isoformat(), "mode": "shadow", "rule_version": "V3.2", "results": results}
+    payload = {"generated_at": datetime.now(timezone.utc).isoformat(), "mode": "shadow", "rule_version": CONFIG["rule_version"], "results": results}
     out_root.mkdir(parents=True, exist_ok=True)
     (out_root / "shadow-report.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8")
     return payload

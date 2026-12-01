@@ -10,7 +10,9 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DECISION_ROOT = ROOT / "installed" / "VibeResearch-2.2.8-mac-arm64" / ".local" / "knowledge" / "decisions"
+from .runtime import PRODUCT_ROOT
+
+DECISION_ROOT = PRODUCT_ROOT / ".local" / "knowledge" / "decisions"
 FACT_TYPES = {"FACT", "CONSENSUS", "MANAGEMENT", "ASSUMPTION", "MODEL RESULT", "INFERENCE"}
 
 

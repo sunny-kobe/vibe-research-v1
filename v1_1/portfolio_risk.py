@@ -16,7 +16,9 @@ import pandas as pd
 from .etf_backtest import MemoryLoader
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "installed" / "VibeResearch-2.2.8-mac-arm64"))
+from .runtime import PRODUCT_ROOT
+
+sys.path.insert(0, str(PRODUCT_ROOT))
 from backtest.risk_xray import compute_risk_xray  # noqa: E402
 
 

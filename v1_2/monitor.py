@@ -1,0 +1,399 @@
+"""Background V1.2 monitor. No browser or trading API dependency."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import asdict
+from datetime import datetime, time, timedelta, timezone
+import fcntl
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import signal
+import subprocess
+from threading import Event
+from time import monotonic
+from uuid import uuid4
+
+from .calendar import CN, latest_complete_end, phase, previous_trading_day, sessions
+from .market import (Quote, complete_bars, eastmoney_bars, eastmoney_quote, final_daily_bar,
+                     quote_quality, tencent_bars, tencent_quotes)
+from .state import connect, drain, encode, queue, read_summary, send
+from .strategy import DEFAULT_CONFIG, evaluate, load_config
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_DB = ROOT / "work" / "v1_2" / "monitor.sqlite3"
+REPORT = ROOT / "outputs" / "v1_2" / "latest.json"
+LOG = logging.getLogger("vibe-monitor")
+
+
+class Monitor:
+    def __init__(self, config, db_path, ledger, report):
+        self.config = config
+        self.params = config["engineering_assumptions"]
+        self.universe = config["universe"]
+        self.db_path, self.ledger, self.report = db_path, ledger, Path(report)
+        self.config_id = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+        self.backoff = {}
+        self.stock_api = os.getenv("VIBE_STOCK_API_BIN")
+
+    def source(self, scope, name, fn, validate, attempts):
+        key = scope, name
+        count, next_try = self.backoff.get(key, (0, 0))
+        started = datetime.now(timezone.utc).isoformat()
+        entry = {"scope": scope, "source": name, "at": started, "raw": None}
+        attempts.append(entry)
+        if monotonic() < next_try:
+            entry.update(status="SKIPPED", reason="BACKOFF")
+            return None
+        try:
+            value, raw = fn(lambda body: entry.update(raw=body))
+            entry["raw"] = raw
+            value = validate(value)
+        except (OSError, ValueError, TypeError, KeyError, IndexError, OverflowError, subprocess.SubprocessError) as exc:
+            self.backoff[key] = count + 1, monotonic() + min(300, 5 * 2 ** min(count, 6))
+            entry.update(status="FAIL", reason=f"{type(exc).__name__}: {str(exc)[:180]}")
+            return None
+        self.backoff.pop(key, None)
+        entry.update(status="PASS", reason=None)
+        return value
+
+    def stock_supplement(self, symbol, capture):
+        proc = subprocess.run([self.stock_api, "get-stock", symbol.upper(), "--source", "sina"],
+                              timeout=5, capture_output=True, text=True)
+        capture(proc.stdout)
+        if proc.returncode:
+            raise ValueError(f"stock-api exited {proc.returncode}")
+        payload = json.loads(proc.stdout)
+        if payload.get("code") != symbol.upper():
+            raise ValueError("stock-api symbol mismatch")
+        # The tested CLI payload does not carry market quote time or executable book.
+        raise ValueError("supplemental quote has no verified timestamp/book")
+
+    def quotes(self, symbols, mode, attempts):
+        def packet(fetch):
+            (quotes, raw) = tencent_quotes(symbols, fetch)
+            if not quotes:
+                raise ValueError("empty Tencent response")
+            return quotes, raw
+
+        packet_result = self.source("quote:batch", "tencent", packet, lambda value: value, attempts) or {}
+
+        def one(symbol):
+            limit = not symbol.startswith(("sh000", "sz399"))
+            def validate(value):
+                if not isinstance(value, Quote):
+                    raise ValueError(value or "MISSING_SECURITY")
+                checked = quote_quality(value, symbol, datetime.now(timezone.utc),
+                                        self.params["quote_max_age_seconds"], mode, limit)
+                if checked["status"] != "PASS":
+                    raise ValueError(",".join(checked["errors"]))
+                return value, checked
+
+            local = []
+            quote = packet_result.get(symbol)
+            try:
+                result = validate(quote)
+                local.append({"scope": symbol, "source": "tencent", "at": result[1]["received_at"],
+                              "status": "PASS", "reason": None, "raw": None})
+                return result, "tencent", local
+            except ValueError as exc:
+                local.append({"scope": symbol, "source": "tencent", "at": datetime.now(timezone.utc).isoformat(),
+                              "status": "FAIL", "reason": str(exc), "raw": None})
+            result = self.source(symbol, "eastmoney", lambda save: eastmoney_quote(symbol, save), validate, local)
+            if result is None and self.stock_api:
+                self.source(symbol, "stock-api/sina", lambda save: self.stock_supplement(symbol, save),
+                            lambda value: value, local)
+            return result, "eastmoney" if result else None, local
+
+        output = {}
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for symbol, (result, source, local) in zip(symbols, pool.map(one, symbols)):
+                attempts.extend(local)
+                if result:
+                    quote, quality = result
+                    output[symbol] = {"quote": quote, "quality": quality, "source": source}
+        return output
+
+    def bars(self, symbol, cutoff, attempts, closing=None):
+        period = 101 if closing else 5
+        day = cutoff.astimezone(CN).date()
+        prior = day if closing else previous_trading_day(day)
+
+        def validate(rows):
+            if closing:
+                result = final_daily_bar(rows, cutoff, closing)
+                if not result:
+                    raise ValueError("bar confirmation missing")
+                return result
+            current = complete_bars(rows, cutoff)
+            prior_bars = complete_bars(rows, datetime.combine(prior, time(15), CN))
+            return current, prior_bars
+
+        scope = f"{symbol}:{period}"
+        for source, call in (
+            ("eastmoney", lambda save: eastmoney_bars(symbol, prior, day, period, save)),
+            ("tencent", lambda save: tencent_bars(symbol, period, save)),
+        ):
+            result = self.source(scope, source, call, validate, attempts)
+            if result:
+                return result, source
+        return None, None
+
+    def acquire(self, end):
+        now = datetime.now(timezone.utc)
+        with closing(connect(self.db_path)) as db:
+            previous = read_summary(self.db_path)
+            try:
+                status = phase(now)
+            except ValueError:
+                status = "CALENDAR_NOT_VERIFIED"
+            day = now.astimezone(CN).date()
+            postclose = status == "CLOSED" and bool(sessions(day))
+            # Recheck the close when daily confirmation was incomplete.
+            check_close = postclose and (end or previous.get("session_date") != str(day)
+                                     or not previous.get("daily_confirmed"))
+            candidates = {code: spec["exchange"] + code for code, spec in self.universe.items()}
+            symbols = set(candidates.values())
+            if status == "IN_SESSION":
+                symbols.update(peer for spec in self.universe.values() for peer in spec.get("peers", []))
+            attempts = []
+            quotes = self.quotes(sorted(symbols), "close" if check_close else "live", attempts) if (
+                status == "IN_SESSION" or check_close) else {}
+            stamp = datetime.now(timezone.utc)
+            cutoff = latest_complete_end(now, self.params["bar_confirmation_seconds"]) if status == "IN_SESSION" else None
+            if cutoff and not any(start <= cutoff.time() <= finish and start <= now.astimezone(CN).time() < finish
+                                  for start, finish in sessions(day)):
+                cutoff = None
+            rid = uuid4().hex
+            results = {}
+            daily = dict(previous.get("daily", {})) if previous.get("session_date") == str(day) else {}
+            if check_close:
+                for code, key in candidates.items():
+                    if key in quotes:
+                        row, source = self.bars(key, stamp, attempts, closing=quotes[key]["quote"])
+                        if row:
+                            daily[code] = {"status": "CONFIRMED", "date": str(day),
+                                           "close": row.close, "source": source, "round_id": rid}
+            intraday = {}
+            if cutoff:
+                keys = [key for code, key in candidates.items() if self.universe[code]["role"] != "watch"]
+                def collect(key):
+                    local = []
+                    result = self.bars(key, cutoff, local)
+                    return result, local
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    for key, (result, local) in zip(keys, pool.map(collect, keys)):
+                        intraday[key] = result
+                        attempts.extend(local)
+            for code, key in candidates.items():
+                spec = self.universe[code]
+                packet = quotes.get(key, {})
+                record = {"quote_time": packet.get("quality", {}).get("quote_time"),
+                          "source": packet.get("source"), "status": "PASS" if packet else "UNKNOWN"}
+                results[code] = record
+                if spec["role"] == "watch":
+                    continue
+                quote = packet.get("quote")
+                if status != "CALENDAR_NOT_VERIFIED":
+                    self.invalidate(db, code, quote, stamp)
+                if status != "IN_SESSION":
+                    record["stages"] = self.unknown(status)
+                    continue
+                if not cutoff:
+                    record["stages"] = self.unknown("COMPLETE_BAR_REQUIRED")
+                    continue
+                bar_end = cutoff.isoformat()
+                bar_pair, source = intraday[key]
+                bars, prior_bars = bar_pair or ([], [])
+                peers = {}
+                for peer in spec.get("peers", []):
+                    peer_quote = quotes.get(peer, {}).get("quote")
+                    peers[peer] = (peer_quote.change_pct if peer_quote and quote
+                                   and abs((peer_quote.at - quote.at).total_seconds()) <= self.params["poll_seconds"]
+                                   else None)
+                # Expire early observations if requests in this cycle took too long.
+                evaluated_at = datetime.now(timezone.utc)
+                quote_gate = quote is not None and quote_quality(
+                    quote, key, evaluated_at, self.params["quote_max_age_seconds"]
+                )["status"] == "PASS"
+                if quote_gate and quote.at < cutoff:
+                    quote_gate = False
+                hk = None
+                if spec.get("hk_evidence_required"):
+                    hk = {"session": phase(evaluated_at, "HK"), "settlement_currency": "CNY",
+                          "underlying_currency": "HKD", "index_code": spec["hk_index"], "index": None, "breadth": None,
+                          "iopv": None, "hkd_cny": None, "fx_policy": "CNY per HKD"}
+                stages = evaluate(code, bars or [], quote, "PASS" if quote_gate else "UNKNOWN",
+                                  peers, self.config, evaluated_at, self.ledger, hk, prior_bars)
+                for path, stage in stages.items():
+                    stage["evidence"] = {"round_id": rid, "rule_version": self.config["rule_version"],
+                                         "implementation_version": self.config["implementation_version"], "quote": asdict(quote) if quote else None,
+                                         "bar_source": source, "bar_end": bar_end,
+                                         "quote_source": packet.get("source")}
+                    if stage["status"] == "TECHNICAL_TRIGGER":
+                        self.trigger(db, code, path, cutoff, evaluated_at, stage)
+                db.execute("INSERT INTO evaluations VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET result=excluded.result",
+                           (code, bar_end, self.config_id, encode(stages)))
+                record["stages"], record["bar_end"] = stages, bar_end
+            valid_times = [row["quote_time"] for row in results.values() if row["quote_time"]]
+            if previous.get("latest_valid_quote_at"):
+                valid_times.append(previous["latest_valid_quote_at"])
+            last_valid = max(valid_times, default=None)
+            monitor_status = ("DEGRADED" if status == "IN_SESSION" and any(
+                row["status"] != "PASS" or (cutoff and row.get("stages") and any(
+                    stage["status"] == "UNKNOWN" for stage in row["stages"].values()))
+                for row in results.values()) else status)
+            data_health = previous.get("data_health", "NOT_CHECKED")
+            if status == "IN_SESSION" or check_close:
+                data_health = "PASS" if all(key in quotes for key in candidates.values()) else "DEGRADED"
+            old_health = previous.get("data_health")
+            if status == "IN_SESSION" and old_health in {"PASS", "DEGRADED"} and old_health != data_health:
+                level = "DATA_RECOVERED" if data_health == "PASS" else "DATA_DEGRADED"
+                LOG.info("market_data=%s round=%s", level, rid)
+                if self.config["mode"] == "enabled":
+                    queue(db, str_id(rid, level), f"Vibe Research {level}", level,
+                          stamp.isoformat(), (stamp + timedelta(minutes=5)).isoformat())
+            report = {"run_id": rid, "report_version": self.config["report_version"],
+                      "rule_version": self.config["rule_version"], "mode": self.config["mode"],
+                      "formal_rule_status": self.config["formal_rule_status"], "config_sha256": self.config_id,
+                      "config": self.config, "at": stamp.isoformat(), "status": monitor_status,
+                      "session_date": str(day), "latest_valid_quote_at": last_valid, "results": results,
+                      "data_health": data_health,
+                      "daily": daily, "daily_confirmed": len(daily) == len(candidates),
+                      "attempts": [{k: v for k, v in item.items() if k != "raw"} for item in attempts]}
+            db.execute("INSERT INTO rounds VALUES (?,?,?)", (rid, stamp.isoformat(), encode(report)))
+            db.executemany("""INSERT INTO attempts (round_id,scope,source,at,status,reason,raw)
+                              VALUES (?,?,?,?,?,?,?)""",
+                           [(rid, a["scope"], a["source"], a["at"], a["status"], a["reason"], a["raw"])
+                            for a in attempts])
+            db.commit()
+        self.publish(report)
+        return report
+
+    @staticmethod
+    def unknown(reason):
+        return {path: {"status": "UNKNOWN", "missing": [reason]} for path in ("S1-A", "S1-B")}
+
+    def trigger(self, db, code, path, cutoff, stamp, stage):
+        key = str_id(self.config_id, code, path, cutoff.isoformat())
+        cursor = db.execute("INSERT OR IGNORE INTO events (id,symbol,path,config_id,at,trigger) VALUES (?,?,?,?,?,?)",
+                            (key, code, path, self.config_id, stamp.isoformat(), encode(stage)))
+        if cursor.rowcount and self.config["mode"] == "enabled" and stage["funding"]["status"] != "REJECTED":
+            funding = "资金审核待核验" if stage["funding"]["status"] == "PENDING_VERIFICATION" else "资金审核通过"
+            evidence = stage["evidence"]
+            text = (f"【技术条件触发｜{code} {path}】{funding}。"
+                    f"确认 {cutoff.isoformat()}，来源 {evidence['quote_source']}/{evidence['bar_source']}。"
+                    f"观察 {stage['observe_min']}–{stage['observe_max']}，当前可执行估价 {stage['entry_price']}，"
+                    f"超过 {stage['do_not_chase_above']} 不追，失效 {stage['invalidation']}，"
+                    f"近端压力 {stage['near_pressure']}，净收益风险比 {stage['net_reward_risk']:.2f}。"
+                    f"计划亏损 {stage['planned_loss_cny']:.2f}，跳空压力 {stage['gap_loss_cny']:.2f}。"
+                    f"条件估算金额上限 {stage['planned_cost_cny']:.2f} 元，需复核共用余额。")
+            queue(db, key, text, "SIGNAL", stamp.isoformat(), (stamp + timedelta(minutes=5)).isoformat())
+
+    def invalidate(self, db, code, quote, stamp):
+        for key, path, at, payload, config_id in db.execute(
+            "SELECT id,path,at,trigger,config_id FROM events WHERE symbol=? AND closed_at IS NULL", (code,)
+        ):
+            stage = json.loads(payload)
+            reason = None
+            if config_id != self.config_id:
+                reason = "CONFIG_CHANGED"
+            elif datetime.fromisoformat(at).astimezone(CN).date() != stamp.astimezone(CN).date():
+                reason = "SESSION_EXPIRED"
+            elif phase(stamp) == "CLOSED":
+                reason = "SESSION_EXPIRED"
+            elif quote and quote.price <= stage["invalidation"]:
+                reason = "STRUCTURE_INVALIDATED"
+            elif quote and quote.ask > stage["do_not_chase_above"]:
+                reason = "ENTRY_RANGE_EXCEEDED"
+            if not reason:
+                continue
+            db.execute("UPDATE events SET closed_at=?, close_reason=? WHERE id=?", (stamp.isoformat(), reason, key))
+            delivery = db.execute("SELECT state FROM outbox WHERE id=?", (key,)).fetchone()
+            if delivery and delivery[0] == "PENDING":
+                db.execute("UPDATE outbox SET state='EXPIRED' WHERE id=?", (key,))
+            if delivery and delivery[0] == "ACCEPTED" and self.config["mode"] == "enabled":
+                queue(db, str_id(key, "invalid"), f"Vibe Research {code} {path} 观察失效 {reason}",
+                      "INVALIDATION", stamp.isoformat(), (stamp + timedelta(minutes=10)).isoformat())
+
+    def publish(self, report):
+        self.report.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.report.with_name(f".{uuid4().hex}.json")
+        tmp.write_text(encode(report) + "\n", encoding="utf-8")
+        os.replace(tmp, self.report)
+
+
+def str_id(*parts):
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:32]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=["run", "once", "probe", "health", "notify-test"])
+    parser.add_argument("--config", default=os.getenv("VIBE_MONITOR_CONFIG", DEFAULT_CONFIG))
+    parser.add_argument("--db", default=os.getenv("VIBE_MONITOR_DB", DEFAULT_DB))
+    parser.add_argument("--report", default=os.getenv("VIBE_MONITOR_REPORT", REPORT))
+    parser.add_argument("--ledger", default=os.getenv("VIBE_LEDGER_PATH", ROOT / ".local" / "ledger.json"))
+    parser.add_argument("--channel", choices=["off", "lark", "macos"], default=os.getenv("VIBE_NOTIFY_CHANNEL", "off"))
+    args = parser.parse_args()
+    if args.action == "health":
+        report = read_summary(args.db)
+        health = {key: report.get(key) for key in ("run_id", "at", "status", "mode", "latest_valid_quote_at")}
+        if report:
+            health["heartbeat_age_seconds"] = (datetime.now(timezone.utc) - datetime.fromisoformat(report["at"])).total_seconds()
+        print(encode(health))
+        return
+    if args.action == "notify-test":
+        if args.channel == "off":
+            parser.error("choose a notification test channel")
+        key = uuid4().hex
+        stamp = datetime.now(timezone.utc)
+        with closing(connect(args.db)) as db:
+            with db:
+                queue(db, key, f"[TEST] Vibe Research V1.2 通知验收 {key[:8]}。无交易信号。",
+                      "TEST", stamp.isoformat(), (stamp + timedelta(minutes=10)).isoformat())
+            drain(db, lambda uid, body: send(args.channel, uid, body), test_id=key)
+            state, receipt = db.execute("SELECT state,receipt FROM outbox WHERE id=?", (key,)).fetchone()
+        print(encode({"test_id": key[:8], "state": state, "receipt": json.loads(receipt) if receipt else None}))
+        if state != "ACCEPTED":
+            raise SystemExit(1)
+        return
+
+    cfg = load_config(args.config)
+    if cfg["mode"] == "enabled" and args.channel != "lark":
+        parser.error("enabled mode requires a configured idempotent Lark channel")
+    monitor = Monitor(cfg, args.db, args.ledger, args.report)
+    stopped = Event()
+    signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+    signal.signal(signal.SIGINT, lambda *_: stopped.set())
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    lock_path = Path(args.db).with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error("a monitor already holds this database lock")
+        while not stopped.is_set():
+            start = monotonic()
+            try:
+                result = monitor.acquire(args.action == "probe")
+                LOG.info("run=%s status=%s latest_quote=%s", result["run_id"], result["status"],
+                         result["latest_valid_quote_at"])
+                if args.channel != "off":
+                    with closing(connect(args.db)) as db:
+                        drain(db, lambda uid, body: send(args.channel, uid, body),
+                              shadow=cfg["mode"] == "shadow", allow_test=False)
+            except Exception:
+                if args.action != "run":
+                    raise
+                LOG.exception("monitor round failed")
+            if args.action != "run":
+                break
+            stopped.wait(max(1, cfg["engineering_assumptions"]["poll_seconds"] - (monotonic() - start)))
+
+
+if __name__ == "__main__":
+    main()

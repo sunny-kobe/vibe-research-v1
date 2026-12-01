@@ -1,0 +1,292 @@
+"""Deterministic, versioned S1 engineering assumptions."""
+from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP
+from math import floor, isfinite
+import json
+from pathlib import Path
+
+from .calendar import sessions
+
+DEFAULT_CONFIG = Path(__file__).with_name("strategy-v3.5.json")
+
+
+def load_config(path=DEFAULT_CONFIG):
+    cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+    if cfg["rule_version"] != "V3.5" or cfg["report_version"] != "1.2":
+        raise ValueError("unexpected strategy version")
+    params = cfg["engineering_assumptions"]
+    if not 30 <= params["poll_seconds"] <= 60 or not 0 < params["quote_max_age_seconds"] <= 120:
+        raise ValueError("monitor cadence or quote age outside supported bounds")
+    if type(params["pivot_radius"]) is not int or not 1 <= params["pivot_radius"] <= 5:
+        raise ValueError("invalid pivot radius")
+    if type(params["structure_bars"]) is not int or not 2 * params["pivot_radius"] + 5 <= params["structure_bars"] <= 24:
+        raise ValueError("invalid structure window")
+    if cfg["mode"] not in {"shadow", "enabled"}:
+        raise ValueError("invalid monitor mode")
+    if cfg["mode"] == "enabled" and (
+        cfg["formal_rule_status"] != "VERIFIED"
+        or cfg["activation_evidence"]["live_data_reviewed"] is not True
+        or cfg["activation_evidence"]["mobile_test_confirmed"] is not True
+    ):
+        raise ValueError("formal rule, live data and mobile delivery acceptance are required")
+    return cfg
+
+
+def round_tick(price, tick):
+    return float((Decimal(str(price)) / Decimal(str(tick))).quantize(
+        Decimal(1), rounding=ROUND_HALF_UP) * Decimal(str(tick)))
+
+
+def pivots(bars, field, radius):
+    prices = [getattr(bar, field) for bar in bars]
+    fn = max if field == "high" else min
+    return [prices[i] for i in range(radius, len(prices) - radius)
+            if prices[i] == fn(prices[i-radius:i+radius+1])
+            and prices[i-radius:i+radius+1].count(prices[i]) == 1]
+
+
+def nearest_resistance(bars, price, radius):
+    highs = [bar.high for bar in bars]
+    levels = [value for i, value in enumerate(highs)
+              if radius <= i < len(highs) - radius
+              and value == max(highs[i-radius:i+radius+1])
+              and value > price]
+    return min(levels, default=None)
+
+
+def structures(bars, p):
+    if bars:
+        last = bars[-1].end
+        day_periods = sessions(last.date())
+        current = next((start for start, end in day_periods if start < last.time() <= end), None)
+        bars = [bar for bar in bars if bar.end.date() == last.date() and current and current < bar.end.time()]
+    if len(bars) < p["structure_bars"]:
+        return {path: {"status": "UNKNOWN", "reason": "MINUTE_HISTORY"} for path in ("S1-A", "S1-B")}
+    recent = bars[-p["structure_bars"]:]
+    base, launch, setup, last = recent[:-4], recent[-4], recent[-3:-1], recent[-1]
+    radius = p["pivot_radius"]
+    base_volume = sorted(bar.volume for bar in base)[len(base) // 2]
+    setup_volume = sum(bar.volume for bar in setup) / len(setup)
+    low = min(bar.low for bar in setup)
+    high = max(bar.high for bar in setup)
+    lows = pivots(base, "low", radius)
+    support = max((value for value in lows if value <= low), default=None)
+    pressure = max(bar.high for bar in base)
+    common = {
+        "re_strength": last.close > high and last.close > last.open,
+        "recovery_volume": last.volume >= setup_volume * p["recovery_volume_ratio"],
+    }
+    a = common | {
+        "support": support is not None and (low - support) / support <= p["support_distance_pct"],
+        "shrinking_pullback_volume": setup_volume <= base_volume * p["pullback_volume_ratio"],
+        "pullback": low < launch.close and setup[-1].close < launch.close,
+        "higher_low_or_reclaim": setup[-1].low > setup[0].low or last.close > launch.high,
+    }
+    b = common | {
+        "breakout": launch.close > pressure and launch.close > launch.open,
+        "breakout_volume": launch.volume >= base_volume * p["breakout_volume_ratio"],
+        "holds_breakout": low >= pressure * (1 - p["hold_depth_pct"])
+        and all(bar.close >= pressure for bar in setup),
+        "consolidation": (high - low) / pressure <= p["hold_width_pct"],
+        "absorption": setup[-1].close >= setup[0].close and setup_volume <= launch.volume,
+    }
+    return {
+        "S1-A": {"status": "STRUCTURE" if all(a.values()) else "NO_SIGNAL", "conditions": a,
+                 "support": support, "invalidation": low, "confirm_price": last.close,
+                 "setup_volume": setup_volume, "baseline_volume": base_volume},
+        "S1-B": {"status": "STRUCTURE" if all(b.values()) else "NO_SIGNAL", "conditions": b,
+                 "support": pressure, "invalidation": min(low, pressure), "confirm_price": last.close,
+                 "setup_volume": setup_volume, "baseline_volume": base_volume},
+    }
+
+
+def pressure_above(current, prior, price, radius):
+    levels = [nearest_resistance(current, price, radius), nearest_resistance(prior, price, radius)]
+    if prior:
+        levels.append(max(bar.high for bar in prior))
+    return min((level for level in levels if level is not None and level > price), default=None)
+
+
+def trade_math(entry, stop, resistance, params, budget, available):
+    tick = params["tick_cny"]
+    slippage = tick * params["slippage_ticks_each_side"]
+    lot = params["minimum_lot"]
+    rate, minimum = params["commission_rate"], params["minimum_commission_cny"]
+
+    def commission(price, qty):
+        return max(minimum, price * qty * rate)
+
+    qty = floor(max(0, budget - minimum) / (entry * lot)) * lot
+    qty = min(qty, floor(available / lot) * lot)
+    while qty > 0 and entry * qty + commission(entry, qty) > budget:
+        qty -= lot
+    if qty <= 0:
+        return None
+    cost = entry * qty + commission(entry, qty)
+    target_fill = round_tick(resistance - slippage, tick)
+    stop_fill = round_tick(stop - slippage, tick)
+    gap_fill = max(tick, round_tick(min(stop_fill, entry * (1 - params["gap_stress_pct"])), tick))
+    if stop_fill <= 0 or target_fill <= 0:
+        return None
+
+    def proceeds(price):
+        return price * qty - commission(price, qty)
+
+    loss = cost - proceeds(stop_fill)
+    reward = proceeds(target_fill) - cost
+    return {"net_reward_risk": reward / loss if loss > 0 else None, "planned_loss_cny": loss,
+            "gap_loss_cny": cost - proceeds(gap_fill), "planned_cost_cny": cost, "quantity": qty,
+            "gap_fill": gap_fill, "entry_fee_cny": commission(entry, qty), "target_fill": target_fill,
+            "stop_fill": stop_fill}
+
+
+def same_slot_volume(current, prior):
+    if len(current) < 4:
+        return None
+    last_four = current[-4:]
+    past = {bar.end.time(): bar for bar in prior}
+    if any(bar.end.time() not in past for bar in last_four):
+        return None
+    matched = [past[bar.end.time()] for bar in last_four]
+    if any(bar.volume <= 0 for bar in matched):
+        return None
+    return {"prior_date": matched[-1].end.date().isoformat(),
+            "slots": [bar.end.time().isoformat() for bar in last_four],
+            "current_volume": [bar.volume for bar in last_four],
+            "prior_volume": [bar.volume for bar in matched],
+            "ratios": [bar.volume / old.volume for old, bar in zip(matched, last_four)]}
+
+
+def funding(path, symbol, cfg, now, planned_cost, gap_loss):
+    """Only an explicitly confirmed local CNY ledger can clear funding."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        confirmed_at = datetime.fromisoformat(data["confirmed_at"])
+        elapsed = (now - confirmed_at).total_seconds()
+        if data["confirmed"] is not True or data["currency"] != "CNY" or not (
+            0 <= elapsed <= cfg["engineering_assumptions"]["ledger_max_age_seconds"]
+        ):
+            raise ValueError("ledger missing confirmation or expired")
+        cash = float(data["cash_cny"])
+        committed = float(data["pending_cny"])
+        unallocated_risk = float(data["remaining_loss_budget_cny"])
+        nav, exposure = float(data["global_nav_cny"]), float(data["global_equity_cny"])
+        open_risk = float(data["open_risk_cny"])
+        theme_room = float(data["remaining_theme_budget_cny"])
+        if data["global_book_complete"] is not True or nav <= 0 or data["leverage"] is not False:
+            raise ValueError("global risk evidence missing")
+        fills = data["fills"]
+        positions = data["positions"]
+        if not isinstance(fills, list) or not isinstance(positions, dict):
+            raise ValueError("invalid fills or positions")
+        invested = {key: 0.0 for key in cfg["universe"]}
+        categories = {key: 0.0 for key in cfg["category_caps_cny"]}
+        for fill in fills:
+            code, value = fill["symbol"], float(fill["deployed_cny"])
+            if code not in invested or not isfinite(value) or value < 0:
+                raise ValueError("invalid fill")
+            invested[code] += value
+            category = cfg["universe"][code].get("category")
+            if category in categories:
+                categories[category] += value
+        if not all(isfinite(x) and x >= 0 for x in (cash, committed, unallocated_risk, nav, exposure, open_risk, theme_room)):
+            raise ValueError("invalid cash or risk values")
+        for key, quantity in positions.items():
+            if key not in invested or not isfinite(float(quantity)) or float(quantity) < 0:
+                raise ValueError("invalid position")
+            if float(quantity) > 0 and cfg["universe"][key].get("category") and not invested[key]:
+                raise ValueError("unreconciled position")
+    except (OSError, TypeError, ValueError, KeyError, OverflowError):
+        return {"status": "PENDING_VERIFICATION", "reasons": ["CONFIRMED_LEDGER_REQUIRED"]}
+
+    instrument = cfg["universe"][symbol]
+    category = instrument["category"]
+    competing = [other for other, spec in cfg["universe"].items()
+                 if spec.get("replaces") == symbol or other == instrument.get("replaces")]
+    total = sum(categories.values()) + committed
+    reasons = []
+    if any(invested.get(other, 0) or float(positions.get(other, 0)) for other in competing):
+        reasons.append("COMPETING_GROWTH_ALLOCATION")
+    if total + planned_cost > min(cfg["stage_caps_cny"]["S1"], cfg["total_cap_cny"]):
+        reasons.append("SHARED_STAGE_BUDGET")
+    if categories[category] + committed + planned_cost > cfg["category_caps_cny"][category]:
+        reasons.append("CATEGORY_BUDGET")
+    if cash - committed - planned_cost < cfg["minimum_cash_cny"]:
+        reasons.append("CASH_RESERVE")
+    if exposure + committed + planned_cost > nav * cfg["global_equity_cap"]:
+        reasons.append("GLOBAL_EQUITY_CAP")
+    if planned_cost > theme_room:
+        reasons.append("THEME_BUDGET")
+    if gap_loss > min(unallocated_risk, nav * cfg["single_trade_loss_hard_cap"]) or (
+            open_risk + gap_loss > nav * cfg["open_loss_cap"]):
+        reasons.append("LOSS_BUDGET")
+    return {"status": "REJECTED" if reasons else "PASS", "reasons": reasons}
+
+
+def evaluate(symbol, bars, quote, quote_status, peers, cfg, now, ledger_path, hk=None, prior_bars=()):
+    p = cfg["engineering_assumptions"]
+    instrument = cfg["universe"][symbol]
+    results = structures(bars, p)
+    comparison = same_slot_volume(bars, prior_bars)
+    for result in results.values():
+        result["price_structure_status"] = result["status"]
+        result["funding"] = {"status": "NOT_EVALUATED"}
+        result["buy_permission"] = "WITHHELD"
+        result["participation"] = peers
+        result["same_slot_volume"] = comparison
+        missing = []
+        if quote is None or quote_status != "PASS":
+            missing.append("LIVE_QUOTE")
+        if not peers or not all(value is not None for value in peers.values()):
+            missing.append("SYNCHRONIZED_PARTICIPATION")
+        if comparison is None:
+            missing.append("PRIOR_SAME_SLOT_VOLUME")
+        if instrument.get("hk_evidence_required"):
+            # No live IOPV, HK index/constituent breadth or FX fixture is approved.
+            # Keep this path closed until the complete timestamped feed exists.
+            missing.append("HK_BREADTH_IOPV_FX_NOT_VERIFIED")
+            result["hk_context"] = hk
+        if missing:
+            result.update(status="UNKNOWN", missing=missing)
+            continue
+        if result["status"] != "STRUCTURE":
+            continue
+        tick = p["tick_cny"]
+        slippage = tick * p["slippage_ticks_each_side"]
+        cap = round_tick(result["confirm_price"] * (1 + p["max_entry_extension_pct"]), tick)
+        entry = round_tick(quote.ask + slippage, tick)
+        stop = round_tick(result["invalidation"] - tick, tick)
+        resistance = pressure_above(bars, prior_bars, quote.ask, p["pivot_radius"])
+        result.update(near_pressure=resistance, invalidation=stop, entry_price=entry,
+                      observe_min=result["confirm_price"], observe_max=cap, do_not_chase_above=cap,
+                      settlement_days=instrument["settlement_days"], currency=quote.currency)
+        expected_limits = tuple(round_tick(Decimal(str(quote.reference)) * (1 + Decimal(str(offset))), tick)
+                                for offset in (instrument["limit"], -instrument["limit"]))
+        book = (expected_limits == (quote.upper, quote.lower) and 0 < quote.bid <= quote.ask < quote.upper and quote.bid > quote.lower
+                and quote.ask_size > 0 and quote.bid_size > 0)
+        result["conditions"].update(
+            participation=all(value > 0 for value in peers.values()),
+            executable=book and entry < quote.upper and
+            (quote.ask - quote.bid) / quote.ask <= p["max_spread_pct"] and quote.amount >= p["min_amount_cny"],
+            within_entry=stop > 0 and result["confirm_price"] <= entry <= cap,
+            order_book_depth=quote.ask_size >= p["minimum_lot"],
+        )
+        if not all(result["conditions"][key] for key in ("executable", "within_entry", "order_book_depth")):
+            result.update(status="REJECTED", reason="PRICE_OR_LIQUIDITY")
+            continue
+        if resistance is None:
+            result.update(status="UNKNOWN", missing=["NEAR_PRESSURE_UNAVAILABLE"])
+            continue
+        risk = trade_math(entry, stop, resistance, p, cfg["stage_caps_cny"]["S1"], quote.ask_size)
+        if risk is None:
+            result.update(status="REJECTED", reason="TRADE_MATH_UNAVAILABLE")
+            continue
+        result.update(risk)
+        ratio = risk["net_reward_risk"]
+        result["conditions"]["reward_risk"] = ratio is not None and ratio >= p["minimum_reward_risk"]
+        if not all(result["conditions"].values()):
+            result["status"] = "REJECTED"
+            continue
+        result["status"] = "TECHNICAL_TRIGGER"
+        result["funding"] = funding(ledger_path, symbol, cfg, now, risk["planned_cost_cny"], risk["gap_loss_cny"])
+    return results

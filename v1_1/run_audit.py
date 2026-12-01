@@ -46,6 +46,7 @@ def main() -> None:
     rel = lambda p: str(Path(p).relative_to(OUT))
     summary = {
         "run_id": run_id,
+        "report_version": "1.2",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "status": "PARTIAL",
         "data_query_time": max((str(r.get("envelope", {}).get("fetched_at", "")) for r in quality["results"]), default=None),
@@ -57,12 +58,16 @@ def main() -> None:
             "ETF 历史估值分位与估值+趋势策略没有真实数据端点",
             "ETF 成分权重与历史成分变化没有真实数据端点",
             "现金分红和现金收益未接入，回测为价格口径",
-            "S1-S4 当前只运行 Shadow Mode，未创建通知任务",
+            "实时 S1 由独立 V1.2 Worker 负责，收盘价格诊断为 NOT_VERIFIED",
         ],
     }
     summary_path = run_root / "summary.json"
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    (OUT / "latest.json").write_text(json.dumps({"run_id": run_id, "summary_path": rel(summary_path), "generated_at": summary["generated_at"]}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    pointer = OUT / f".latest-{run_id}.json"
+    pointer.write_text(json.dumps({"run_id": run_id, "report_version": summary["report_version"],
+                                  "summary_path": rel(summary_path), "generated_at": summary["generated_at"]},
+                                 ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    pointer.replace(OUT / "latest.json")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 

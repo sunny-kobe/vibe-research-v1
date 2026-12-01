@@ -12,16 +12,13 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import asdict, dataclass
-from datetime import datetime, time, timezone
+from datetime import date, datetime, time, timezone
 from pathlib import Path
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
 
-ROOT = Path(__file__).resolve().parents[1]
-PRODUCT_ROOT = ROOT / "installed" / "VibeResearch-2.2.8-mac-arm64"
-PYTHON = PRODUCT_ROOT / "runtime" / "python" / "bin" / "python"
-FETCH_SCRIPT = PRODUCT_ROOT / ".agents" / "skills" / "data-access" / "scripts" / "fetch_endpoint.py"
+from .runtime import FETCH_SCRIPT, PRODUCT_ROOT, PYTHON
 
 
 @dataclass
@@ -49,6 +46,9 @@ class QualityRecord:
     validation_status: str
     raw_data_reference: str | None
     validation_messages: list[str]
+    raw_date: str | None = None
+    quote_age_seconds: float | None = None
+    vendor_delay_seconds: float | None = None
 
 
 def _tz(market: str) -> str:
@@ -95,8 +95,12 @@ def parse_quote_time(raw: Any, market: str) -> tuple[str | None, str | None]:
         return value, None
     zone = ZoneInfo(zone_name)
     try:
+        if len(value) == 10 and "-" in value:
+            return value, None
         if value.isdigit() and len(value) == 14:
             parsed = datetime.strptime(value, "%Y%m%d%H%M%S").replace(tzinfo=zone)
+        elif market == "HK" and "/" in value:
+            parsed = datetime.strptime(value, "%Y/%m/%d %H:%M:%S").replace(tzinfo=zone)
         elif value.isdigit() and len(value) == 8:
             return value, None
         else:
@@ -115,7 +119,7 @@ def _session(quote_time: str | None, market: str, fallback: str | None = None) -
         return str(fallback or "UNKNOWN").upper()
     try:
         local = datetime.fromisoformat(quote_time).timetz().replace(tzinfo=None)
-    except ValueError:
+    except (TypeError, ValueError):
         return "UNKNOWN"
     if market == "CN":
         if time(9, 30) <= local < time(11, 30) or time(13) <= local <= time(15):
@@ -152,7 +156,7 @@ def _freshness(quote_time: str | None, fetched_at: str | None) -> str:
         if age <= 86400 * 3:
             return "RECENT"
         return "STALE"
-    except ValueError:
+    except (TypeError, ValueError):
         return "UNKNOWN"
 
 
@@ -165,7 +169,7 @@ def _latency_seconds(quote_time: str | None, fetched_at: str | None) -> float | 
         if q.tzinfo is None:
             return None
         return round((f - q).total_seconds(), 3)
-    except ValueError:
+    except (TypeError, ValueError):
         return None
 
 
@@ -195,11 +199,42 @@ def envelope_records(envelope: dict[str, Any], endpoint: str) -> list[QualityRec
     status = str(envelope.get("status", "failed"))
     fetched_at = envelope.get("fetched_at")
     out: list[QualityRecord] = []
-    for evidence in envelope.get("evidence", []) or []:
-        if not isinstance(evidence, dict):
-            continue
+    evidence_rows = [row for row in envelope.get("evidence", []) or [] if isinstance(row, dict)]
+
+    def snapshot_key(row):
+        return (row.get("market", envelope.get("market")), str(row.get("symbol", envelope.get("symbol", ""))).lower(),
+                row.get("source") or envelope.get("primary_source"), row.get("raw_ref"), row.get("period"))
+
+    snapshot_times = {}
+    for evidence in evidence_rows:
+        if evidence.get("field") == "quote_time" and evidence.get("value") is not None:
+            snapshot_times.setdefault(snapshot_key(evidence), set()).add(str(evidence["value"]))
+    for evidence in evidence_rows:
+        evidence = evidence.copy()
+        field = evidence.get("field")
         market = str(evidence.get("market", envelope.get("market", "")))
+        symbol = str(evidence.get("symbol", envelope.get("symbol", "")))
+        if "quote" in endpoint and field != "quote_time" and not evidence.get("quote_time"):
+            sibling = snapshot_times.get(snapshot_key(evidence), set())
+            if len(sibling) == 1:
+                evidence["quote_time"] = next(iter(sibling))
         field_status, messages, freshness, raw_quote_time, quote_time, latency = _validate(evidence, endpoint, fetched_at, market)
+        period = str(evidence.get("period") or "")
+        if market not in {"CN", "US", "HK"} or (envelope.get("market") and market != envelope["market"]):
+            field_status = "FAIL"
+            messages.append("市场身份不匹配")
+        if envelope.get("symbol") and _bare_symbol(symbol) != _bare_symbol(str(envelope["symbol"])):
+            field_status = "FAIL"
+            messages.append("证券身份不匹配")
+        try:
+            quote_day = date.fromisoformat(period)
+        except ValueError:
+            quote_day = None
+        if quote_time and quote_day and datetime.fromisoformat(quote_time).date() != quote_day:
+            field_status = "FAIL"
+            messages.append("报价所属日期与标准化时间不一致")
+        if status == "failed":
+            field_status = "FAIL"
         endpoint_state = _endpoint_status(status)
         note = str(evidence.get("note", ""))
         fallback_session = None
@@ -217,10 +252,12 @@ def envelope_records(envelope: dict[str, Any], endpoint: str) -> list[QualityRec
             raw_quote_time=raw_quote_time,
             quote_time=quote_time,
             fetched_at=fetched_at,
-            latency_seconds=latency,
+            latency_seconds=None,
+            quote_age_seconds=latency,
+            raw_date=period or None,
             timezone=_tz(market),
             market_session=_session(quote_time, market, fallback_session),
-            frequency="1D" if "kline" in endpoint else "snapshot",
+            frequency="bar" if "kline" in endpoint else "snapshot",
             adjustment=evidence.get("adjustment"),
             freshness=freshness,
             endpoint_status=endpoint_state,
@@ -251,6 +288,8 @@ def fetch_endpoint(endpoint: str, symbol: str, args: dict[str, Any] | None = Non
     """调用原版取数器并返回 envelope、raw 路径和质量对象。"""
     out_root = (out_root or Path(tempfile.mkdtemp(prefix="vibe-v11-fetch-"))).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
+    # Each call gets a new directory even when a caller reuses the parent.
+    out_root = Path(tempfile.mkdtemp(prefix="request-", dir=out_root))
     cmd = [str(PYTHON), str(FETCH_SCRIPT), "--endpoint", endpoint, "--symbol", symbol,
            "--args", json.dumps(args or {}, ensure_ascii=False), "--out-dir", str(out_root),
            "--timeout", str(timeout)]
@@ -266,19 +305,23 @@ def fetch_endpoint(endpoint: str, symbol: str, args: dict[str, Any] | None = Non
                 env["VRA_SEC_CONTACT"] = contact
         except (OSError, json.JSONDecodeError):
             pass
-    proc = subprocess.run(cmd, cwd=PRODUCT_ROOT, env=env, capture_output=True, text=True, timeout=timeout + 20)
-    envelope_path = out_root / "fetch" / f"{endpoint}.json"
-    if envelope_path.exists():
-        envelope = json.loads(envelope_path.read_text(encoding="utf-8"))
-    else:
-        try:
-            envelope = json.loads(proc.stdout)
-        except json.JSONDecodeError:
-            envelope = {"status": "failed", "symbol": symbol, "errors": [{"error": proc.stderr[-500:]}]}
+    exit_code = None
+    try:
+        proc = subprocess.run(cmd, cwd=PRODUCT_ROOT, env=env, capture_output=True, text=True, timeout=timeout + 20)
+        exit_code = proc.returncode
+        envelope_path = out_root / "fetch" / f"{endpoint}.json"
+        candidate = json.loads(envelope_path.read_text(encoding="utf-8") if envelope_path.is_file() else proc.stdout)
+        if not isinstance(candidate, dict):
+            raise ValueError("invalid endpoint result")
+        if (exit_code, candidate.get("status")) not in {(0, "ok"), (2, "partial"), (3, "failed")}:
+            raise ValueError(f"fetch subprocess exited {exit_code}")
+        envelope = candidate
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        envelope = {"status": "failed", "symbol": symbol, "errors": [{"error": type(exc).__name__}]}
     return {
         "endpoint": endpoint,
         "symbol": symbol,
-        "exit_code": proc.returncode,
+        "exit_code": exit_code,
         "envelope": envelope,
         "out_dir": str(out_root),
         "quality": [asdict(r) for r in envelope_records(envelope, endpoint)],
@@ -288,13 +331,15 @@ def fetch_endpoint(endpoint: str, symbol: str, args: dict[str, Any] | None = Non
 def read_raw_rows(result: dict[str, Any]) -> list[dict[str, Any]]:
     """从端点的 raw extracted JSON 读取完整序列。"""
     envelope = result["envelope"]
+    if envelope.get("status") == "failed":
+        return []
     out_dir = Path(result["out_dir"])
     refs = (envelope.get("extra") or {}).get("raw_files") or []
     for ref in reversed(refs):
         if "extracted" not in str(ref) or not str(ref).endswith(".json"):
             continue
-        p = out_dir / str(ref)
-        if p.exists():
+        p = (out_dir / str(ref)).resolve()
+        if p.is_relative_to(out_dir) and p.is_file():
             doc = json.loads(p.read_text(encoding="utf-8"))
             rows = doc.get("rows") if isinstance(doc, dict) else None
             if isinstance(rows, list):

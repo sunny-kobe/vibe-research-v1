@@ -1,0 +1,272 @@
+from contextlib import closing
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+from subprocess import CompletedProcess
+from unittest.mock import patch
+
+import pandas as pd
+import pytest
+
+from v1_1.data_quality import envelope_records, fetch_endpoint, read_raw_rows
+from v1_1.etf_backtest import build_cash_flow_schedule, simulate_cash_flow_model, trading_rules
+from v1_1.s1_s4_shadow import evaluate_daily_frame
+from v1_2.calendar import CN, completed_daily, latest_complete_end, phase
+from v1_2.market import Bar, Quote, complete_bars, final_daily_bar, quote_quality
+from v1_2.monitor import Monitor
+from v1_2.state import connect, drain, queue
+from v1_2.strategy import evaluate, load_config, structures
+
+
+def ledger_frame(days, opens, closes=None):
+    return pd.DataFrame({"open": opens, "close": closes or opens, "raw_pre_close": opens,
+                         "reference_verified": True}, index=pd.to_datetime(days))
+
+
+def test_independent_fees_cash_and_returns_from_one_ledger():
+    frame = ledger_frame(["2026-04-01", "2026-05-06", "2026-06-01"], [10, 10, 10], [10, 9, 11])
+    result = simulate_cash_flow_model(frame, "monthly_external", 1005, market="CN", symbol="159915")
+    assert [row["fee"] for row in result["trades"]] == [5, 5, 5]
+    assert [row["cash_after"] for row in result["trades"]] == [0, 0, 0]
+    assert min(row["cash"] for row in result["equity"]) == 0
+    assert result["fees"] == 15
+    assert result["final_value"] == 3300
+    assert result["total_return"] == pytest.approx(3300 / 3015 - 1)
+    assert result["max_drawdown"] == pytest.approx(min(row["unit_nav"] for row in result["equity"]) - 1)
+
+
+def test_fees_reserved_and_market_selected_explicitly():
+    frame = ledger_frame(["2026-04-01", "2026-04-02"], [10, 10])
+    cn = simulate_cash_flow_model(frame, "buy_hold", 1000, market="CN", symbol="159915")
+    us = simulate_cash_flow_model(frame, "buy_hold", 1000, market="US")
+    assert cn["trades"] == []
+    assert us["trades"][0]["quantity"] == 100
+    assert us["fees"] == 0
+    assert trading_rules("CN", "etf", "159915").fee(10000, "SELL") == 5
+    assert trading_rules("CN", "stock", "601899").fee(10000, "SELL") == 10
+
+
+def test_manual_xirr_and_unverified_cn_reference():
+    frame = ledger_frame(["2025-12-01", "2026-12-01"], [10, 10], [10, 11])
+    result = simulate_cash_flow_model(frame, "buy_hold", 1000)
+    assert result["cash_flows"] == [{"date": "2025-12-01", "amount": -1000},
+                                    {"date": "2026-12-01", "amount": 1100}]
+    assert result["xirr"] == pytest.approx(.10)
+    frame["reference_verified"] = False
+    blocked = simulate_cash_flow_model(frame, "buy_hold", 1005, market="CN", symbol="159915")
+    assert not blocked["trades"]
+    assert blocked["blocked"][0]["reason"] == "EXCHANGE_REFERENCE_NOT_VERIFIED"
+
+
+def test_six_batches_do_not_depend_on_future_and_ma_uses_prior_close():
+    days = pd.date_range("2025-01-02", periods=220, freq="B")
+    short = build_cash_flow_schedule(days[:65], "six_batches", 6000)
+    assert build_cash_flow_schedule(days, "six_batches", 6000)[:len(short)] == short
+    frame = ledger_frame(days, [10] * 220, [10] * 199 + [20] + [10] * 20)
+    assert simulate_cash_flow_model(frame, "ma200", 1000)["reason"] == "MA200_WARMUP_MISSING"
+    result = simulate_cash_flow_model(frame, "ma200", 1000, start=days[200].date())
+    assert [row["side"] for row in result["trades"]] == ["BUY", "SELL"]
+    assert result["trades"][0]["date"] == days[200].date().isoformat()
+
+
+def test_snapshot_association_and_wrong_date():
+    common = {"symbol": "sz159915", "market": "CN", "source": "tencent", "period": "2026-12-01", "raw_ref": "fresh"}
+    fields = {"price": 2.4, "amount": 23000, "change_pct": 1.01, "quote_time": "20261201100201"}
+    evidence = [common | {"field": key, "value": value} for key, value in fields.items()]
+    evidence += [common | {"field": "other", "raw_ref": "other", "value": 1},
+                 common | {"field": "last_close", "value": 2.3, "quote_time": "20261130100201"}]
+    envelope = {"status": "ok", "symbol": "sz159915", "market": "CN",
+                "fetched_at": "2026-12-01T10:02:30+08:00", "evidence": evidence}
+    rows = {r.field: r for r in envelope_records(envelope, "tx_quote")}
+    for field in fields:
+        assert rows[field].quote_time == "2026-12-01T10:02:01+08:00"
+        assert rows[field].quote_age_seconds == 29
+        assert rows[field].vendor_delay_seconds is None
+    assert rows["other"].quote_time is None
+    assert rows["last_close"].field_status == "FAIL"
+
+
+def test_failed_request_cannot_read_previous_cache(tmp_path):
+    old = tmp_path / "fetch"
+    old.mkdir()
+    (old / "tx_kline.json").write_text('{"status":"ok"}')
+    with patch("v1_1.data_quality.subprocess.run", return_value=CompletedProcess([], 2, "", "failed")):
+        result = fetch_endpoint("tx_kline", "159915", out_root=tmp_path)
+    assert result["envelope"]["status"] == "failed"
+    assert result["out_dir"] != str(tmp_path)
+    assert read_raw_rows(result) == []
+
+
+def quote(at, price=10.06):
+    return Quote("sz159915", at, at.isoformat(), price, 10, 8e7, 1, price - .001, price, 1000, 1000, 12, 8)
+
+
+def test_freshness_is_contextual_and_trading_date_required():
+    now = datetime(2026, 12, 1, 10, 30, tzinfo=CN)
+    q = quote(now - timedelta(seconds=91))
+    assert quote_quality(q, q.symbol, now, 90)["status"] == "UNKNOWN"
+    assert quote_quality(q, q.symbol, now, 90, "historical")["status"] == "PASS"
+    old = replace(q, at=q.at - timedelta(days=1))
+    assert "WRONG_TRADING_DATE" in quote_quality(old, q.symbol, now, 90)["errors"]
+    assert quote_quality(replace(q, at=now - timedelta(seconds=30)), q.symbol, now, 90)["status"] == "PASS"
+
+
+def test_daily_completion_and_lunch():
+    now = datetime(2026, 12, 1, 15, 10, tzinfo=CN)
+    q = quote(now, 10)
+    row = Bar(now.replace(hour=0, minute=0), 10, 10, 11, 9, 100)
+    assert final_daily_bar([row], now, q) == row
+    assert completed_daily(now.date(), now, True)
+    assert not completed_daily(now.date(), now, False)
+    intraday = now.replace(hour=14)
+    assert final_daily_bar([row], intraday, replace(q, at=intraday)) is None
+    assert phase(now.replace(hour=12)) == "LUNCH"
+    assert phase(now.replace(month=10, day=1)) == "CLOSED"
+    history = ledger_frame(["2026-12-01"], [10])
+    assert evaluate_daily_frame("159915", history, pd.DataFrame(), as_of=pd.Timestamp(now),
+                                close_confirmed=True)["daily_complete"] is True
+
+
+def test_cutoff_ignores_future_and_rejects_conflicting_duplicates():
+    open_ = datetime(2026, 12, 1, 9, 30, tzinfo=CN)
+    first = Bar(open_ + timedelta(minutes=5), 1, 1, 1.1, .9, 10)
+    second = replace(first, end=first.end + timedelta(minutes=5))
+    now = second.end + timedelta(seconds=3)
+    assert latest_complete_end(now, 8) == first.end
+    assert complete_bars([second, first, first], first.end) == [first]
+    with pytest.raises(ValueError, match="conflicting"):
+        complete_bars([first, replace(first, volume=99)], first.end)
+    with pytest.raises(ValueError, match="missing"):
+        complete_bars([second], second.end)
+
+
+def example_bars(path, resistance=10.9):
+    # Synthetic fixture, including a confirmed high well before either setup.
+    base = [(9.91, 9.95, 9.99, 9.88, 100)] * 8
+    if path == "S1-A":
+        base[2] = (9.9, 9.94, 9.99, 9.8, 100)
+        tail = [(9.95, 10.01, 10.04, 9.94, 150), (9.95, 9.9, 9.98, 9.81, 55),
+                (9.9, 9.94, 9.98, 9.85, 60), (9.94, 10.06, 10.07, 9.93, 130)]
+    else:
+        base[2] = (9.93, 9.99, 10.025, 9.91, 100)
+        tail = [(9.99, 10.04, 10.045, 9.98, 140), (10.04, 10.03, 10.041, 10.026, 60),
+                (10.03, 10.035, 10.04, 10.027, 58), (10.035, 10.06, 10.07, 10.03, 130)]
+    prefix = [(9.95, 10, 10.01, 9.92, 100), (10, 10.02, resistance, 9.95, 100),
+              (10, 9.95, 10.035, 9.92, 100)]
+    start = datetime(2026, 12, 1, 9, 35, tzinfo=CN)
+    return [Bar(start + timedelta(minutes=5 * i), *row) for i, row in enumerate(prefix + base + tail)]
+
+
+@pytest.mark.parametrize("path", ["S1-A", "S1-B"])
+def test_s1_paths_and_funding_independent(tmp_path, path):
+    cfg = load_config()
+    bars = example_bars(path)
+    now = bars[-1].end + timedelta(seconds=12)
+    q = quote(now)
+    params = cfg["engineering_assumptions"]
+    assert structures(bars, params)[path]["status"] == "STRUCTURE"
+    assert structures(bars[:-1] + [replace(bars[-1], volume=1)], params)[path]["status"] == "NO_SIGNAL"
+    unknown = evaluate("159915", bars, None, "UNKNOWN", {}, cfg, now, tmp_path / "missing")
+    assert unknown[path]["status"] == "UNKNOWN"
+    peers = {"market": 1.0, "weight": 0.5}
+    prior = [replace(bar, end=bar.end - timedelta(days=1)) for bar in bars]
+    assert evaluate("159915", bars, q, "PASS", peers, cfg, now, tmp_path / "missing")[path]["status"] == "UNKNOWN"
+    result = evaluate("159915", bars, q, "PASS", peers, cfg, now, tmp_path / "missing", prior_bars=prior)[path]
+    assert result["status"] == "TECHNICAL_TRIGGER"
+    assert result["buy_permission"] == "WITHHELD"
+    assert result["funding"]["status"] == "PENDING_VERIFICATION"
+    near = evaluate("159915", example_bars(path, 10.075), q, "PASS", peers, cfg, now,
+                    tmp_path / "missing", prior_bars=prior)[path]
+    assert near["status"] == "REJECTED"
+    assert near["near_pressure"] == 10.075
+    assert not near["conditions"]["reward_risk"]
+
+
+def test_notification_dedupe_retry_and_shadow(tmp_path):
+    start = datetime(2026, 12, 1, 8, tzinfo=timezone.utc)
+    attempts = []
+    def sender(key, body):
+        attempts.append(key)
+        if len(attempts) == 1:
+            raise OSError("simulated timeout")
+        return {"status": "SIMULATED"}
+
+    with closing(connect(tmp_path / "state.db")) as db:
+        with db:
+            queue(db, "x", "[TEST] fixture", "TEST", start.isoformat())
+            queue(db, "x", "[TEST] fixture", "TEST", start.isoformat())
+            queue(db, "real", "signal", "SIGNAL", start.isoformat())
+        drain(db, sender, now=start)
+        drain(db, sender, now=start + timedelta(seconds=5))
+        drain(db, sender, now=start + timedelta(seconds=20))
+        drain(db, sender, now=start + timedelta(seconds=60))
+        assert attempts == ["x", "x"]
+        assert sorted(db.execute("SELECT id,state,tries FROM outbox")) == [
+            ("real", "SUPPRESSED", 0), ("x", "ACCEPTED", 2)]
+
+
+def test_event_survives_restart_until_invalidated(tmp_path):
+    cfg = load_config()
+    monitor = Monitor(cfg, tmp_path / "monitor.db", tmp_path / "private.json", tmp_path / "report.json")
+    now = datetime(2026, 12, 1, 10, tzinfo=CN)
+    stage = {"invalidation": 9.9, "do_not_chase_above": 10.5, "funding": {"status": "PENDING_VERIFICATION"}}
+    with closing(connect(monitor.db_path)) as db, db:
+        monitor.trigger(db, "159915", "S1-A", now, now, stage)
+        monitor.trigger(db, "159915", "S1-A", now + timedelta(minutes=5), now, stage)
+        assert db.execute("SELECT COUNT(*) FROM events").fetchone() == (1,)
+    with closing(connect(monitor.db_path)) as db, db:
+        monitor.invalidate(db, "159915", quote(now, 9.8), now)
+        assert db.execute("SELECT close_reason FROM events").fetchone() == ("STRUCTURE_INVALIDATED",)
+        assert not list(db.execute("SELECT * FROM outbox"))
+
+
+def test_worker_records_fresh_source_trigger_and_feed_failure(tmp_path, monkeypatch):
+    bars = example_bars("S1-A")
+    now = bars[-1].end + timedelta(seconds=10)
+    last = bars[-1]
+    prior = [replace(bar, end=bar.end - timedelta(days=1)) for bar in bars[:-1]]
+    prior.append(replace(last, end=last.end - timedelta(days=1), high=last.close))
+    for i in range(len(bars), 48):
+        stamp = (last.end.replace(hour=9, minute=35) + timedelta(minutes=5 * i)
+                 if i < 24 else last.end.replace(hour=13, minute=5) + timedelta(minutes=5 * (i - 24)))
+        prior.append(Bar(stamp - timedelta(days=1), 9.94, 10.04, 10.05, 9.93, 110))
+    config = load_config()
+    config["universe"] = {key: config["universe"][key] for key in ["159915"]}
+    service = Monitor(config, tmp_path / "events.db", tmp_path / "missing.json", tmp_path / "latest.json")
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    def native(keys, capture):
+        capture("SYNTHETIC_NATIVE")
+        return {key: replace(quote(now), symbol=key) for key in keys}, "SYNTHETIC_NATIVE"
+
+    def east(_symbol, _start, _end, _period, capture):
+        capture("SYNTHETIC_BARS")
+        return bars + prior, "SYNTHETIC_BARS"
+
+    def failed(*_):
+        raise OSError("SYNTHETIC_NETWORK_FAILURE")
+
+    monkeypatch.setattr("v1_2.monitor.datetime", Frozen)
+    monkeypatch.setattr("v1_2.monitor.tencent_quotes", native)
+    monkeypatch.setattr("v1_2.monitor.eastmoney_bars", east)
+    report = service.acquire(False)
+    stage = report["results"]["159915"]["stages"]["S1-A"]
+    assert stage["status"] == "TECHNICAL_TRIGGER"
+    assert stage["funding"]["status"] == "PENDING_VERIFICATION"
+    assert stage["same_slot_volume"]["prior_date"] == "2026-11-30"
+    monkeypatch.setattr("v1_2.monitor.tencent_quotes", failed)
+    monkeypatch.setattr("v1_2.monitor.eastmoney_quote", failed)
+    next_report = service.acquire(False)
+    assert next_report["results"]["159915"]["stages"]["S1-A"]["status"] == "UNKNOWN"
+    assert next_report["latest_valid_quote_at"] == report["latest_valid_quote_at"]
+    with closing(connect(service.db_path)) as db:
+        assert db.execute("SELECT COUNT(*) FROM events").fetchone() == (1,)
+        assert db.execute("SELECT COUNT(*) FROM outbox").fetchone() == (0,)
+        found = db.execute("SELECT source,raw FROM attempts WHERE round_id=? AND scope=?",
+                           (report["run_id"], "sz159915:5")).fetchone()
+        assert found == ("eastmoney", "SYNTHETIC_BARS")

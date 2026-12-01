@@ -1,0 +1,91 @@
+"""Chromium checks exercise the dashboard HTTP routes and JS together."""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+from shutil import copyfile
+from threading import Thread
+
+import pytest
+from playwright.sync_api import sync_playwright
+
+from v1_2.dashboard import ROOT, server
+
+
+@contextmanager
+def browser_page(root):
+    with server(0, root) as http:
+        thread = Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with sync_playwright() as pw:
+                options = {"channel": "chrome"} if os.getenv("VIBE_BROWSER_CHROME") else {}
+                browser = pw.chromium.launch(**options)
+                try:
+                    page = browser.new_page()
+                    errors = []
+                    page.on("pageerror", lambda error: errors.append(str(error)))
+                    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+                    response = page.goto(f"http://127.0.0.1:{http.server_port}/v1_1/dashboard.html")
+                    assert response.status == 200
+                    for section in ("monitor", "cards", "backtests", "shadow", "risk"):
+                        page.locator(f"#{section}[data-ready=true]").wait_for()
+                    yield page
+                    assert not errors
+                finally:
+                    browser.close()
+        finally:
+            http.shutdown()
+            thread.join()
+
+
+def dump(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def test_dashboard_chromium_and_missing_fields(tmp_path):
+    html = tmp_path / "v1_1" / "dashboard.html"
+    html.parent.mkdir()
+    copyfile(ROOT / "v1_1/dashboard.html", html)
+    output = tmp_path / "outputs" / "v1_1"
+    run = output / "runs" / "current"
+    pointer = {"run_id": "current", "summary_path": "runs/current/summary.json", "report_version": "1.2"}
+    paths = {"backtests": "backtests/matrix.json", "shadow": "shadow/shadow-report.json",
+             "risk": "risk/reference-risk.json"}
+    dump(output / "latest.json", pointer)
+    dump(run / "summary.json", pointer | {"status": "PARTIAL"} | {
+        key: {"path": f"runs/current/{path}"} for key, path in paths.items()})
+    dump(run / paths["backtests"], {"results": [{"symbol": "TEST-ETF", "metrics": {"total_return": .1}}]})
+    dump(run / paths["shadow"], {"results": [{"symbol": "TEST-ETF", "stages": {"S1-B": {"status": "NOT_VERIFIED"}}}]})
+    dump(run / paths["risk"], {"risk_xray": {"inputs": {"aligned_days": 90}}})
+    dump(tmp_path / "outputs/v1_2/latest.json", {
+        "run_id": "monitor-fixture", "report_version": "1.2", "rule_version": "V3.5",
+        "latest_valid_quote_at": "2026-12-01T16:15:00+08:00", "results": {"TEST-ETF": None},
+    })
+    with browser_page(tmp_path) as page:
+        assert "current · 版本 1.2" in page.locator("#meta").inner_text()
+        assert "monitor-fixture" in page.locator("#monitor").inner_text()
+        assert "2026-12-01T16:15:00+08:00" in page.locator("#monitor").inner_text()
+        assert "10.00% / UNKNOWN" in page.locator("#backtests").inner_text()
+        assert "NOT_VERIFIED" in page.locator("#shadow").inner_text()
+        assert "S1-A" in page.locator("#shadow").inner_text()
+        assert "S1-B" in page.locator("#shadow").inner_text()
+        assert "90" in page.locator("#risk").inner_text()
+        assert "UNKNOWN" in page.locator("#risk").inner_text()
+
+
+@pytest.mark.skipif(not os.getenv("VIBE_BROWSER_REAL_REPORTS"), reason="requires local real report files")
+def test_dashboard_chromium_real_latest_pointers():
+    pointer = json.loads((ROOT / "outputs/v1_1/latest.json").read_text())
+    latest = json.loads((ROOT / "outputs/v1_2/latest.json").read_text())
+    with browser_page(ROOT) as page:
+        assert pointer["run_id"] in page.locator("#meta").inner_text()
+        assert latest["run_id"] in page.locator("#monitor").inner_text()
+        assert latest["latest_valid_quote_at"] in page.locator("#monitor").inner_text()
+        assert page.locator("#monitor tbody tr").count() == 7
+        assert page.locator("#backtests tbody tr").count() > 0
+        assert page.locator("#shadow tbody tr").count() > 0
+        assert page.locator("#risk tbody tr").count() > 0
+        assert "S1-A" in page.locator("#shadow").inner_text()
+        assert "S1-B" in page.locator("#shadow").inner_text()
