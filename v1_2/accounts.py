@@ -94,12 +94,12 @@ def currency_of(symbol):
     return "HKD" if symbol[:5].isdigit() and symbol[5:] == ".HK" else "USD"
 
 
-def value_snapshot(path, view_path, view_hash, scope, funding_account, positions, start, end, confirmed_hash=None):
+def value_snapshot(path, view_path, view_hash, scope, funding_account, positions, start, end, confirmed_hash=None, *, historical_checkpoint=False):
     """Derive long-only CNY totals from timestamped, identified account evidence."""
     try:
         if not isinstance(scope, dict) or not scope or any(
             not key or kind not in {"broker", "bank"} for key, kind in scope.items()
-        ) or scope.get(funding_account) != "broker":
+        ) or (not historical_checkpoint and scope.get(funding_account) != "broker"):
             raise AccountEvidenceError("ACCOUNT_SCOPE_UNCONFIRMED")
         raw = Path(path).read_bytes()
         fingerprint = sha256(raw).hexdigest()
@@ -114,11 +114,14 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
             raise ValueError("invalid quote maps")
 
         cash_by_currency = defaultdict(Decimal)
+        native_cash = {}
         reported_positions = {}
         account_times = {}
         usable_cny = None
         for account, record in snap["accounts"].items():
             account_times[account] = evidence_time(record, start, end)
+            if historical_checkpoint and account_times[account] != end:
+                raise AccountEvidenceError("ACCOUNT_CHECKPOINT_TIME_MISMATCH")
             if not isinstance(record["cash"], dict) or not isinstance(record["positions"], dict):
                 raise ValueError("invalid account row")
             if record["long_only"] is not True or (scope[account] == "bank" and record["positions"]):
@@ -128,6 +131,7 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
                 if currency not in CURRENCIES or not 0 <= available <= total:
                     raise ValueError("invalid cash balance")
                 cash_by_currency[currency] += total
+                native_cash[account, currency] = total
                 if account == funding_account and currency == "CNY":
                     usable_cny = available
             for symbol, raw_units in record["positions"].items():
@@ -135,7 +139,7 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
                 if units:
                     reported_positions[account, position_code(symbol)] = units
 
-        if usable_cny is None:
+        if usable_cny is None and not historical_checkpoint:
             raise AccountEvidenceError("FUNDING_ACCOUNT_CNY_CASH_MISSING")
         booked = trade_positions(view_path, view_hash, scope, account_times)
         if any(abs(booked.get(key, 0) - reported_positions.get(key, 0)) > EPSILON
@@ -165,9 +169,13 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
             securities_by_currency[currency] += price * units
 
         rates = {"CNY": Decimal(1)}
-        for currency in (cash_by_currency.keys() | securities_by_currency.keys()) - {"CNY"}:
-            if not cash_by_currency[currency] and not securities_by_currency[currency]:
-                continue
+        currencies = {currency for currency in cash_by_currency.keys() | securities_by_currency.keys()
+                      if cash_by_currency[currency] or securities_by_currency[currency]}
+        if historical_checkpoint:
+            currencies.update(snap["fx_cny_per_unit"])
+        for currency in currencies - {"CNY"}:
+            if currency not in CURRENCIES:
+                raise ValueError("unsupported FX currency")
             quote = snap["fx_cny_per_unit"].get(currency)
             if quote is None:
                 raise AccountEvidenceError("ACCOUNT_FX_MISSING")
@@ -182,9 +190,10 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
         nav_cny = cash_cny + securities_cny
         if nav_cny <= 0 or not all(isfinite(float(value)) for value in (cash_cny, securities_cny, nav_cny)):
             raise ValueError("invalid derived NAV")
-        return {"status": "RECONCILED", "snapshot_sha256": fingerprint, "account_count": len(scope)}, {
-            "available_cny": usable_cny, "cash_cny": cash_cny, "nav_cny": nav_cny, "securities_cny": securities_cny,
-        }
+        values = {"available_cny": usable_cny, "cash_cny": cash_cny, "nav_cny": nav_cny, "securities_cny": securities_cny}
+        if historical_checkpoint:
+            values.update(native_cash=native_cash, fx_rates=rates)
+        return {"status": "RECONCILED", "snapshot_sha256": fingerprint, "account_count": len(scope)}, values
     except AccountEvidenceError as exc:
         return {"status": "UNRECONCILED", "reason": str(exc)}, None
     except (OSError, KeyError, TypeError, ValueError, AttributeError, DecimalException, OverflowError):

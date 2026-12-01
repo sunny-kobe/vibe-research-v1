@@ -107,6 +107,40 @@ python -m v1_2.accounts .local/accounts.json .local/holdings-snapshot.json .loca
 VIBE_HOLDINGS_VIEW=.local/holdings-snapshot.json VIBE_ACCOUNTS_SNAPSHOT=.local/accounts.json python -m v1_2.monitor once
 ```
 
+### 历史净值与投资收益
+
+把各估值时点的上游持仓视图、账户快照和已绑定指纹的确认台账归档在私有目录。现金流水用下列标准 CSV 表头，可由银行或券商账单整理。命令输出为本地私人数据。
+
+```csv
+id,at,account,currency,kind,amount,pair,source_ref,fx_cny_per_unit,fx_as_of,fx_source_ref
+```
+
+- 每行记录唯一 ID、带时区的入账时间、账户别名、原币种、类型、带符号金额和来源。估值窗口内的所有现金变化都应录入，包括结算和费用。完整流水可只有表头，表示该期间没有现金变化。
+- `deposit` 和 `withdraw` 是跨出组合范围的资金流，分别为正数和负数。`income`、`fee` 和 `trade` 是组合内收益、费用和交易结算。仅非人民币外部资金流填写三项 FX 字段，按流入/流出时人民币每单位原币的汇率计量。估值时点发生的外币资金流使用该快照的同一汇率，即使余额已经取空，也在快照保留该汇率。
+- `transfer_out` 与 `transfer_in` 使用相同 `pair`，两账户、同币种、等额反向。`fx_out` 与 `fx_in` 使用相同 `pair`，同一账户内的不同币种。两条腿须落在同一估值区间，暂缺在途资产建模。
+- 每个估值点固定组合范围，并使用同一时点的所有账户余额。持仓视图日期对应估值日，确认台账可稍后录入。现金流水覆盖第一个时点之后至最后一个时点，包含末点的流水。归档前由用户核对流水完整性及分类，可用 `shasum -a 256 .local/history/cash.csv` 取得校验指纹。
+
+在私有目录创建清单，路径相对于清单。以下使用历史日期示意。
+
+```json
+{
+  "version": 1,
+  "journal_confirmed": true,
+  "cash_journal": "cash.csv",
+  "cash_journal_sha256": "<reviewed-csv-sha256>",
+  "checkpoints": [
+    {"at": "2025-01-01T15:00:00+08:00", "ledger": "open-ledger.json", "holdings_view": "open-holdings.json", "accounts_snapshot": "open-accounts.json"},
+    {"at": "2026-01-01T15:00:00+08:00", "ledger": "close-ledger.json", "holdings_view": "close-holdings.json", "accounts_snapshot": "close-accounts.json"}
+  ]
+}
+```
+
+```sh
+python -m v1_2.performance .local/history/manifest.json
+```
+
+报告先逐区间核对每个账户、每个币种的期初现金加流水是否等于期末现金。通过后提供估值序列、扣除净出入金的人民币投资盈亏、TWR 和资金加权收益 XIRR。估值点视为该时点的资金已入账。缺少资金流时点估值时只给链式 Modified Dietz 近似值，按区间内实际时间做权重。XIRR 复用上游按中国时区归日及 365 天年化的求解器，多次符号切换的资金序列暂不发布单一 XIRR。现金对账验证金额一致性，流水的范围和分类依赖已确认的账单。[CFA Institute 收益计算说明](https://www.gipsstandards.org/standards/gips-standards-for-firms/gips-standards-handbook-for-firms/)
+
 ```sh
 python -m playwright install chromium
 python -m pytest -q v1_1/tests v1_2/tests
