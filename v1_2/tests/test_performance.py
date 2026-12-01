@@ -139,11 +139,32 @@ def test_performance_cli_on_archived_account_evidence_and_bound_journal(tmp_path
     assert report["xirr_annualized"] == pytest.approx(0)
     assert "synthetic-transfer" not in result.stdout
 
+    point = tmp_path / "final-checkpoint.json"
+    dump(point, rows[-1])
+    risk_policy = tmp_path / "risk-policy.json"
+    dump(risk_policy, {"version": 1, "limits": {"require_no_account_leverage": True, "max_drawdown": ".01"},
+                       "scenarios": {"hkd": {"fx": {"HKD": "-.10"}}, "world": {"equity": "-.20"}}})
+    risk_cmd = [sys.executable, "-m", "v1_2.exposure", "--checkpoint", str(point),
+                "--risk-policy", str(risk_policy), "--performance-history", str(manifest)]
+    risk_report = json.loads(subprocess.run(risk_cmd, capture_output=True, text=True,
+                                           check=True, timeout=10).stdout)["risk_policy"]
+    assert risk_report["status"] == "PASS"
+    assert risk_report["drawdown_evidence"] == "VERIFIED"
+    assert [row["status"] for row in risk_report["checks"]] == ["PASS", "PASS"]
+    assert Decimal(risk_report["checks"][0]["observed"]) == 0
+    assert Decimal(risk_report["scenarios"][0]["observed_contribution"]) == Decimal("-.10")
+    assert Decimal(risk_report["scenarios"][1]["observed_contribution"]) == 0
+
     original = journal.read_text()
     journal.write_text(original.replace("-1000", "-999"))
     result = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
     assert result.returncode == 1
     assert json.loads(result.stdout)["reason"] == "CASH_JOURNAL_FINGERPRINT_MISMATCH"
+
+    risk_report = json.loads(subprocess.run(risk_cmd, capture_output=True, text=True,
+                                           check=True, timeout=10).stdout)["risk_policy"]
+    assert risk_report["status"] == "UNKNOWN"
+    assert risk_report["drawdown_evidence"] == "HISTORY_UNAVAILABLE_OR_UNRECONCILED"
 
     payload["cash_journal_sha256"] = sha256(journal.read_bytes()).hexdigest()
     dump(manifest, payload)

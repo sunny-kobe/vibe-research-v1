@@ -160,6 +160,49 @@ python -m v1_2.exposure --disclosures .local/fund-filings --checkpoint .local/hi
 - 重叠是共同发行人权重逐项取较小值后求和，保留两只基金各自的持仓日。报告不把部分披露重标为 100%。默认最多接纳 120 天前的持仓，且已在报告日公布。可用 `--max-age-days` 调整研究时效。衍生品、现金工具与未披露成分保留缺口。
 - 设置 `VIBE_FUND_DISCLOSURES=.local/fund-filings` 再运行 `python -m v1_1.run_audit`，公开参考风险页会显示已识别公司敞口和基金披露重叠。账户估值点不会写入该公开参考页。
 
+### 组合风险预算与压力情景
+
+在本地 JSON 写入自己的风险政策，再用同一份穿透数据评估。以下阈值和冲击只用于演示。
+
+```json
+{
+  "version": 1,
+  "limits": {
+    "min_cash_weight": ".05",
+    "max_equity_weight": ".95",
+    "max_security_weight": ".40",
+    "max_issuer_weight": ".20",
+    "sector_caps": {"Information Technology": ".40"},
+    "theme_caps": {"sample_semiconductor": ".35"},
+    "max_tactical_weight": ".10",
+    "require_no_account_leverage": true,
+    "max_drawdown": ".20"
+  },
+  "themes": {"sample_semiconductor": ["LEI:549300S4KLFTLO7GSQ80", "LEI:549300WV6GIDOZJTV909"]},
+  "tactical_symbols": [],
+  "scenarios": {
+    "market_and_technology": {"equity": "-.20", "sectors": {"Information Technology": "-.30"}},
+    "issuer_loss": {"issuers": {"LEI:549300S4KLFTLO7GSQ80": "-.50"}},
+    "usd": {"fx": {"USD": "-.10"}}
+  }
+}
+```
+
+```sh
+# 公开参考组合
+python -m v1_2.exposure --disclosures .local/fund-filings --risk-policy .local/risk-policy.json
+
+# 私有估值点及以同一点收尾的现金流历史
+python -m v1_2.exposure --disclosures .local/fund-filings --checkpoint .local/history/point.json --risk-policy .local/risk-policy.json --performance-history .local/history/manifest.json
+```
+
+- 公司、行业、主题的预算比较基于可见多头净值权重。已知权重超限就标为 `BREACH`。即使把未分类份额加进来仍在限额内才标为 `PASS`。介于两者之间是 `UNKNOWN`。主题由用户给出的发行人名单定义。战术标注按证券汇总，`tactical_symbols: []` 表示已经明确确认无战术仓。
+- 现金比例用组合现金合计。监控的可用现金仍由券商与可用资金的独立审核处理。账户无杠杆检查只接受已对账快照，基金内嵌杠杆仍待核验。
+- 只有历史最后一个估值点的时点和两份证据指纹与当前估值点一致，且区间收益均为精确 TWR，才评估回撤上限，回撤只覆盖归档估值时点。金额对账失败时继续报告当前敞口，回撤标为未知。
+- 多头冲击按发行人、主题、行业、市场的顺序选择一个幅度，高优先级覆盖低优先级。配置冲突的主题震幅会报错。未分类资产形成条件冲击区间。FX 情景独立，只衡量已对账现金和证券按估值币种的人民币折算。当前模型尚未计算衍生品、套保、经济汇率敞口和冲击时流动性，情景区间不代表整体经济损失边界。
+
+这份政策报告为本地研究与人工复核输入。当前监控的正式提醒与资金放行条件仍由原有审核处理。
+
 ```sh
 python -m playwright install chromium
 python -m pytest -q v1_1/tests v1_2/tests

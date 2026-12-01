@@ -1,14 +1,15 @@
 """Combine direct equity and disclosed fund holdings by issuer."""
 import argparse
 from collections import defaultdict
+from csv import Error as CsvError
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 from itertools import combinations
 import json
 from pathlib import Path
 from xml.etree.ElementTree import ParseError
 
-from .accounts import AccountEvidenceError, amount, read_checkpoint, unique_object
+from .accounts import AccountEvidenceError, amount, currency_of, read_checkpoint, unique_object
 from .calendar import CN
 from .fund_disclosures import CATALOG, SEC_SERIES, load_reviewed_holdings, parse_nport
 from .state import encode
@@ -118,10 +119,16 @@ def analyze(weights, funds, as_of, max_age_days, sectors=None):
             "identified_weights": [sum(x.values()), sum(y.values())],
         })
     identified_weight = sum(r["total_weight"] for r in issuers)
+    disclosed_equity = sum(direct.values()) + sum(
+        portfolio[symbol] * sum(row.weight for row in fund.holdings)
+        for symbol, fund in active.items() if symbol in portfolio
+    )
     incomplete = (identified_weight + cash < 1 or sum(sector_totals.values()) < identified_weight
                   or sum(country.values()) < identified_weight)
     return {
         "as_of": as_of.isoformat(), "status": "PARTIAL" if incomplete else "PASS",
+        "security_weights": {symbol: weight for symbol, weight in portfolio.items() if symbol != CASH},
+        "known_equity_weight": disclosed_equity,
         "identified_equity_weight": identified_weight, "cash_weight": cash,
         "unallocated_weight": 1 - cash - identified_weight, "unclassified_positions": unclassified_positions,
         "issuers": issuers, "funds": fund_status, "overlap": overlap,
@@ -136,7 +143,7 @@ def read_disclosures(directory, as_of):
     candidates = list(load_reviewed_holdings())
     errors = {}
     if directory is not None:
-        for symbol in KNOWN_FUNDS:
+        for symbol in SEC_SERIES:
             path = directory / f"{symbol}.txt"
             if not path.exists():
                 continue
@@ -185,6 +192,13 @@ def checkpoint_portfolio(path, config_path=None, *, now=None):
     positions = dict(values["positions_cny"])
     if values["cash_cny"]:
         positions[CASH] = values["cash_cny"]
+    values_by_currency = defaultdict(Decimal)
+    for (_, currency), value in values["native_cash"].items():
+        if value:
+            values_by_currency[currency] += value * values["fx_rates"][currency]
+    for symbol, value in values["positions_cny"].items():
+        values_by_currency[currency_of(symbol)] += value
+    evidence.update(checkpoint_at=at.isoformat(), valuation_currency_weights=normalize_weights(values_by_currency))
     return normalize_weights(positions), at.astimezone(CN).date(), evidence
 
 
@@ -197,7 +211,11 @@ def main():
     parser.add_argument("--config", type=Path, help="account evidence settings when using --checkpoint")
     parser.add_argument("--as-of", type=date.fromisoformat)
     parser.add_argument("--max-age-days", type=int, default=120)
+    parser.add_argument("--risk-policy", type=Path, help="local limits and shock scenarios")
+    parser.add_argument("--performance-history", type=Path, help="recheck the history manifest for the drawdown limit")
     args = parser.parse_args()
+    if args.performance_history and not (args.checkpoint and args.risk_policy):
+        parser.error("--performance-history requires --checkpoint and --risk-policy")
     try:
         kind, evidence = "REFERENCE", None
         as_of = args.as_of or datetime.now(CN).date()
@@ -211,6 +229,31 @@ def main():
             weights = json.loads(args.portfolio.read_bytes(), object_pairs_hook=unique_object)
             kind = "PRIVATE_INPUT"
         report = disclosure_report(weights, as_of, args.disclosures, args.max_age_days)
+        if args.risk_policy:
+            from .risk_policy import evaluate_policy
+
+            drawdown = None
+            drawdown_status = "HISTORY_NOT_PROVIDED"
+            if args.performance_history:
+                from .performance import load_report
+                from .risk_policy import matched_drawdown
+                from .strategy import DEFAULT_CONFIG, load_config
+
+                config = load_config(args.config or DEFAULT_CONFIG)
+                max_age = timedelta(seconds=config["engineering_assumptions"]["ledger_max_age_seconds"])
+                try:
+                    history = load_report(args.performance_history, max_age, datetime.now(timezone.utc))
+                    drawdown = matched_drawdown(history, evidence)
+                    drawdown_status = "VERIFIED" if drawdown is not None else "MATCHED_EXACT_TWR_REQUIRED"
+                except (OSError, ValueError, AttributeError, TypeError, KeyError, DecimalException, CsvError):
+                    drawdown_status = "HISTORY_UNAVAILABLE_OR_UNRECONCILED"
+            policy = json.loads(args.risk_policy.read_bytes(), object_pairs_hook=unique_object)
+            report["risk_policy"] = evaluate_policy(
+                report, policy, valuation_currency=evidence["valuation_currency_weights"] if evidence else None,
+                account_leverage_evidence=evidence is not None, drawdown=drawdown,
+            )
+            if args.performance_history or "max_drawdown" in policy.get("limits", {}):
+                report["risk_policy"]["drawdown_evidence"] = drawdown_status
     except AccountEvidenceError as exc:
         parser.exit(1, f"exposure report failed: {exc}\n")
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
