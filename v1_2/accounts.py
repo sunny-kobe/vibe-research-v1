@@ -155,6 +155,7 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
             raise AccountEvidenceError("ACCOUNT_AGGREGATE_POSITIONS_MISMATCH")
 
         quotes = {}
+        quote_evidence = {}
         valued_symbols = set(totals_by_symbol)
         if proposed_symbol:
             valued_symbols.add(proposed_symbol)
@@ -163,11 +164,12 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
             mark = snap["marks"].get(symbol)
             if mark is None:
                 raise AccountEvidenceError("ACCOUNT_MARK_MISSING")
-            evidence_time(mark, start, end)
+            observed_mark_at = evidence_time(mark, start, end)
             price, currency = amount(mark["price"]), currency_of(symbol)
             if price <= 0 or mark["currency"] != currency:
                 raise ValueError("invalid security mark")
             quotes[symbol] = price, currency
+            quote_evidence[symbol] = {"as_of": observed_mark_at.isoformat(), "source_ref": mark["source_ref"]}
             securities_by_currency[currency] += price * totals_by_symbol.get(symbol, 0)
 
         rates = {"CNY": Decimal(1)}
@@ -195,7 +197,9 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
         values = {"available_cny": usable_cny, "cash_cny": cash_cny, "nav_cny": nav_cny, "securities_cny": securities_cny}
         if historical_checkpoint:
             values.update(
-                native_cash=native_cash, fx_rates=rates,
+                native_cash=native_cash, fx_rates=rates, mark_evidence=quote_evidence,
+                marks_cny={symbol: price * rates[currency] for symbol, (price, currency) in quotes.items()
+                           if currency in rates},
                 positions_cny={symbol: units * quotes[symbol][0] * rates[quotes[symbol][1]]
                                for symbol, units in totals_by_symbol.items()},
             )

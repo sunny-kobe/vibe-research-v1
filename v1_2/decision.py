@@ -9,7 +9,7 @@ import re
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
-from .accounts import AccountEvidenceError, amount, read_checkpoint, unique_object
+from .accounts import AccountEvidenceError, amount, read_checkpoint, timestamp, unique_object
 from .calendar import CN
 from .exposure import CASH, analyze, load_disclosure_evidence, normalize_weights, values_by_currency_cny
 from .portfolio import position_code
@@ -131,7 +131,7 @@ def build_review(checkpoint, policy_path, proposal, *, disclosures=None, config_
             "tactical": tactical}
 
 
-def record_decision(review_path, note, archive, *, previous=None, now=None):
+def record_decision(review_path, note, archive, *, previous=None, retrospective=None, now=None):
     now = now or datetime.now(timezone.utc)
     raw = review_path.read_bytes()
     review = json.loads(raw, object_pairs_hook=unique_object)
@@ -170,10 +170,26 @@ def record_decision(review_path, note, archive, *, previous=None, now=None):
         if parent != sha256(previous_raw).hexdigest():
             raise ValueError("PREVIOUS_REVISION_CHANGED")
 
+    attachment = None
+    if retrospective is not None:
+        outcome_raw = retrospective.read_bytes()
+        outcome = json.loads(outcome_raw, object_pairs_hook=unique_object)
+        source_revision = outcome["decision_revision"]
+        if (previous is None or outcome.get("version") != 1 or outcome["decision_id"] != decision_id
+                or type(source_revision) is not int or not 1 <= source_revision < revision
+                or (outcome["symbol"], outcome["track"]) != (symbol, track)
+                or timestamp(outcome["close_at"]) > now):
+            raise ValueError("RETROSPECTIVE_DECISION_SCOPE_MISMATCH")
+        source_path = archive / f"{decision_id}-{source_revision:06d}.json"
+        if sha256(source_path.read_bytes()).hexdigest() != outcome["decision_sha256"]:
+            raise ValueError("RETROSPECTIVE_DECISION_FINGERPRINT_MISMATCH")
+        attachment = {"sha256": sha256(outcome_raw).hexdigest(), "report": outcome}
     location = archive / f"{decision_id}-{revision:06d}.json"
     record = {"version": 1, "decision_id": decision_id, "revision": revision, "previous_sha256": parent,
               "symbol": symbol, "track": track, "recorded_at": now.isoformat(), "review_sha256": sha256(raw).hexdigest(),
               "decision": note, "review": review}
+    if attachment is not None:
+        record["retrospective"] = attachment
     with NamedTemporaryFile(dir=archive, prefix=".decision-", delete=False) as file:
         pending = Path(file.name)
         try:
@@ -227,6 +243,7 @@ def main():
     save.add_argument("--review", type=Path, required=True)
     save.add_argument("--archive", type=Path, default=ROOT / ".local" / "decisions")
     save.add_argument("--previous", type=Path)
+    save.add_argument("--retrospective", type=Path)
 
     verify = commands.add_parser("verify")
     verify.add_argument("latest", type=Path)
@@ -238,7 +255,8 @@ def main():
                                       config_path=args.config, history=args.performance_history)))
         elif args.command == "record":
             note = json.loads(args.decision.read_bytes(), object_pairs_hook=unique_object)
-            record = record_decision(args.review, note, args.archive, previous=args.previous)
+            record = record_decision(args.review, note, args.archive, previous=args.previous,
+                                     retrospective=args.retrospective)
             print(encode({"status": "RECORDED", "revision_file": str(record)}))
         else:
             print(encode(verify_revisions(args.latest)))

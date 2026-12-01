@@ -232,6 +232,33 @@ python -m v1_2.decision verify "$previous_decision"
 
 每次保存都追加一个归档版本，文件只对本机用户可读。校验可检查当前版本指向的祖先以及它们的 SHA-256，当前版本指纹可用于独立留存。归档保留在私有忽略目录。
 
+### 成交后复盘
+
+用原始人工决定版本、该版本引用的期初估值点和后来已确认的期末估值点复盘。原券商账户和证券从证据确定。导出上游流水后，人工把已核对的账单成交 ID 与真实成交时点填入本地文件。上游录入时间只用于台账管理。以下为格式示例。
+
+```json
+{
+  "version": 1,
+  "status": "CONFIRMED",
+  "source_refs": ["broker-statement-reference"],
+  "fills": [{"trade_id":"upstream-trade-id","executed_at":"2026-12-01T14:21:00+08:00","source_ref":"fill-line-reference"}]
+}
+```
+
+```sh
+umask 077
+decision_revision=".local/decisions/original-revision.json"
+python -m v1_2.retrospective "$decision_revision" .local/execution.json --opening .local/history/opening-point.json --closing .local/history/closing-point.json > .local/outcome.json
+# 若决定已经有后续版本，请将下一行改为当前最新归档。
+previous_revision="$decision_revision"
+python -m v1_2.decision record .local/revisited-decision.json --review .local/review.json --previous "$previous_revision" --retrospective .local/outcome.json
+```
+
+- `PENDING` 表示待核对，`CONFIRMED_NO_FILL` 表示已经核对账单且未成交。这两种状态的 `fills` 必须为空。发现可能相关的同账户买入但未关联时，继续保留待核验。手工勾选的成交须与期末已确认流水中的账户、证券、买入类型和日期匹配，且发生在所选决定之后。
+- 报告以明确关联的成交份额为范围。已验证的未平仓份额可按期末市价拆出价格变动、实际成交相对估值点的价差与费用。缺费用、期末报价早于最后一笔成交、后续卖出、拆股、分红或补录早期同账户交易时保留成交核对，暂不归因。收益来自盈利增长、估值变化还是市场因素仍需要独立研究证据。
+- 可用 `--benchmark` 提供用户已确认的人民币总回报序列。格式为 `version: 1`、`confirmed: true`、`basis: "TOTAL_RETURN_CNY"`、`weights` 和 `observations`。权重例为 `{"VOO":".70","QQQM":".30"}`。每个观测含带时区的 `at`、`source_ref`、`VOO` 和 `QQQM` 的总回报值。每笔成交和期末都要有同期观测。以每笔实际含费投入为基准资本，按给定比例买入后持有，缺观测时基准差额保持未知。
+- 归档时成交报告必须指向本决定链上存在且内容一致的原始版本。后续决定和复盘追加为新版本。当前按单条决定复核，跨决定的成交 ID 排重、卖出后批次归因、收益归因及真实账单验收仍待完成。
+
 ```sh
 python -m playwright install chromium
 python -m pytest -q v1_1/tests v1_2/tests
@@ -240,7 +267,7 @@ python -m pytest -q v1_1/tests v1_2/tests
 VIBE_BROWSER_REAL_REPORTS=1 python -m pytest -q v1_2/tests/test_dashboard.py
 
 # 在已安装上游 Node 依赖的目录，用真实本地 API 和隔离的合成数据测试账户链路。
-VIBE_TEST_UPSTREAM_HOME="$VIBE_RESEARCH_HOME" python -m pytest -q v1_2/tests/test_accounts_integration.py
+VIBE_TEST_UPSTREAM_HOME="$VIBE_RESEARCH_HOME" python -m pytest -q v1_2/tests/test_accounts_integration.py v1_2/tests/test_retrospective.py
 
 # 在独立验证环境安装上游完整依赖，再执行上游套件。
 python -m pip install -r Vibe-Research/.agents/skills/data-access/scripts/requirements.txt

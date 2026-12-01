@@ -1,0 +1,246 @@
+"""Reconcile explicitly linked fills to a private decision and marked account history."""
+import argparse
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, DecimalException
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+
+from .accounts import AccountEvidenceError, amount, read_checkpoint, timestamp, unique_object
+from .calendar import CN
+from .decision import verify_revisions
+from .portfolio import position_code
+from .state import encode
+from .strategy import DEFAULT_CONFIG, load_config
+
+
+def text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def input_digest(document):
+    body = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return sha256(body.encode()).hexdigest()
+
+
+def checkpoint(path, window, now, symbol=None):
+    entry = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+    at, scope, values, evidence = read_checkpoint(entry, path.parent, window, now, proposed_symbol=symbol)
+    raw_view = (path.parent / entry["holdings_view"]).read_bytes()
+    if sha256(raw_view).hexdigest() != evidence["holdings_sha256"]:
+        raise ValueError("HOLDINGS_VIEW_CHANGED_DURING_REVIEW")
+    trades = {}
+    for row in json.loads(raw_view, object_pairs_hook=unique_object)["trades"]:
+        ident = row["id"]
+        if not text(ident) or ident in trades:
+            raise ValueError("UPSTREAM_TRADE_ID_INVALID")
+        trades[ident] = row
+    return at, scope, values, evidence | {"checkpoint_at": at.isoformat()}, trades
+
+
+def link_fills(spec, candidates, after, through):
+    if (type(spec.get("version")) is not int or spec["version"] != 1
+            or spec.get("status") not in {"PENDING", "CONFIRMED", "CONFIRMED_NO_FILL"}
+            or not isinstance(spec.get("fills"), list)):
+        raise ValueError("INVALID_EXECUTION_EVIDENCE")
+    refs = spec.get("source_refs", [])
+    confirmed = spec["status"] != "PENDING"
+    if confirmed and (not isinstance(refs, list) or not refs or not all(map(text, refs))):
+        raise ValueError("EXECUTION_STATEMENT_REFERENCE_REQUIRED")
+    if bool(spec["fills"]) != (spec["status"] == "CONFIRMED"):
+        raise ValueError("EXECUTION_STATUS_DOES_NOT_MATCH_FILLS")
+
+    linked = {}
+    for item in spec["fills"]:
+        ident = item["trade_id"]
+        if ident in linked:
+            raise ValueError("DUPLICATE_EXECUTION_ID")
+        if ident not in candidates:
+            raise ValueError("EXECUTION_ID_NOT_IN_CONFIRMED_LEDGER")
+        fill = candidates[ident]
+        if not text(item.get("source_ref")):
+            raise ValueError("EXECUTION_STATEMENT_REFERENCE_REQUIRED")
+        at = timestamp(item["executed_at"])
+        if not after < at <= through or fill["date"] != at.astimezone(CN).date().isoformat():
+            raise ValueError("EXECUTION_TIME_MISMATCH")
+        units, price = amount(fill["shares"]), amount(fill["price"])
+        fee = amount(fill["fee"]) if fill["fee"] is not None else None
+        if units <= 0 or price <= 0 or (fee is not None and fee < 0):
+            raise ValueError("EXECUTION_NUMBERS_INVALID")
+        linked[ident] = {"trade_id": ident, "executed_at": at.isoformat(), "units": units,
+                         "price_cny": price, "fee_cny": fee, "debit_cny": units * price + fee if fee is not None else None,
+                         "source_ref": item["source_ref"]}
+    return sorted(linked.values(), key=lambda fill: (fill["executed_at"], fill["trade_id"]))
+
+
+def compare_benchmark(baseline, fills, close, pnl):
+    if baseline is None:
+        return {"status": "UNKNOWN", "reason": "BENCHMARK_EVIDENCE_REQUIRED"}
+    try:
+        if (baseline.get("confirmed") is not True or type(baseline.get("version")) is not int
+                or baseline["version"] != 1 or baseline.get("basis") != "TOTAL_RETURN_CNY"):
+            raise ValueError("benchmark basis not confirmed")
+        weights = {key: amount(value) for key, value in baseline["weights"].items()}
+        if set(weights) != {"VOO", "QQQM"} or sum(weights.values()) != 1 or not (
+                Decimal(".6") <= weights["VOO"] <= Decimal(".8")):
+            raise ValueError("benchmark outside mandate")
+        quotes = {}
+        for row in baseline["observations"]:
+            at = timestamp(row["at"])
+            if at in quotes or not text(row.get("source_ref")) or at > close:
+                raise ValueError("invalid benchmark observation")
+            levels = {key: amount(row[key]) for key in weights}
+            if min(levels.values()) <= 0:
+                raise ValueError("invalid benchmark levels")
+            quotes[at] = (levels, row["source_ref"])
+        ending, end_source = quotes[close]
+        final_value = Decimal(0)
+        used_sources = {end_source}
+        for fill in fills:
+            start, source = quotes[timestamp(fill["executed_at"])]
+            final_value += fill["debit_cny"] * sum(weights[key] * ending[key] / start[key] for key in weights)
+            used_sources.add(source)
+        cost = sum(fill["debit_cny"] for fill in fills)
+        benchmark_pnl = final_value - cost
+        return {"status": "MODELED", "basis": "SAME_CNY_DEBIT_AT_EACH_FILL_TOTAL_RETURN",
+                "weights": weights, "pnl_cny": benchmark_pnl, "return": benchmark_pnl / cost,
+                "actual_minus_benchmark_cny": pnl - benchmark_pnl, "source_refs": sorted(used_sources)}
+    except (AttributeError, KeyError, TypeError, ValueError, DecimalException):
+        return {"status": "UNKNOWN", "reason": "BENCHMARK_OBSERVATIONS_OR_BASIS_UNVERIFIED"}
+
+
+def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAULT_CONFIG, benchmark=None, now=None):
+    now = now or datetime.now(timezone.utc)
+    verified = verify_revisions(decision_path)
+    raw = decision_path.read_bytes()
+    if sha256(raw).hexdigest() != verified["latest_sha256"]:
+        raise ValueError("DECISION_CHANGED_DURING_REVIEW")
+    archived = json.loads(raw, object_pairs_hook=unique_object)
+    symbol = position_code(archived["symbol"])
+    review = archived["review"]
+    if not symbol.isdecimal() or review["symbol"] != symbol or review["execution"] != "HYPOTHETICAL":
+        raise ValueError("CNY_BUY_REVIEW_REQUIRED")
+    cfg = load_config(config_path)
+    config_digest = sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+    window = timedelta(seconds=cfg["engineering_assumptions"]["ledger_max_age_seconds"])
+    start_at, scope, old, start_evidence, opening_trades = checkpoint(opening, window, now, symbol)
+    end_at, end_scope, ending, end_evidence, closing_trades = checkpoint(closing, window, now)
+    if scope != end_scope:
+        raise ValueError("RETROSPECTIVE_SCOPE_CHANGED")
+    if any(review["evidence"].get(key) != value for key, value in start_evidence.items()) or (
+            review["evidence"].get("strategy_config_sha256") != config_digest):
+        raise ValueError("OPENING_CHECKPOINT_DOES_NOT_MATCH_DECISION_REVIEW")
+    after = timestamp(archived["recorded_at"])
+    if not start_at <= after < end_at:
+        raise ValueError("RETROSPECTIVE_TIME_WINDOW_INVALID")
+    if any(closing_trades.get(ident) != trade for ident, trade in opening_trades.items()):
+        raise ValueError("CONFIRMED_UPSTREAM_TRADE_HISTORY_CHANGED")
+
+    account = old["confirmed_ledger"]["funding_account"]
+    after_day = after.astimezone(CN).date().isoformat()
+    scope_trades = {ident: row for ident, row in closing_trades.items() if ident not in opening_trades
+                    and row["account"] == account and row["symbol"] == symbol}
+    new_rows = {ident: row for ident, row in scope_trades.items() if row["date"] >= after_day}
+    candidates = {ident: row for ident, row in new_rows.items() if row["type"] == "buy"}
+    fills = link_fills(spec, candidates, after, end_at)
+    out = {"version": 1, "decision_id": archived["decision_id"], "decision_revision": archived["revision"],
+           "decision_sha256": verified["latest_sha256"], "symbol": symbol, "track": archived["track"],
+           "action": archived["decision"]["action"], "close_at": end_at.isoformat(),
+           "evidence": {"opening": start_evidence, "closing": end_evidence,
+                        "statement_refs": spec.get("source_refs", []), "execution_evidence_sha256": input_digest(spec)},
+           "execution": {"status": "PENDING_VERIFICATION", "unlinked_buy_count": len(candidates) - len(fills)},
+           "attribution": {"status": "UNKNOWN", "reason": "NO_RECONCILED_FILLS"},
+           "benchmark": {"status": "UNKNOWN", "reason": "NO_COMPARABLE_POSITION_OUTCOME"}}
+    if not fills:
+        if spec["status"] == "CONFIRMED_NO_FILL" and not candidates:
+            out["execution"]["status"] = "CONFIRMED_NO_FILL"
+        elif spec["status"] == "CONFIRMED_NO_FILL":
+            out["execution"]["reason"] = "UNRESOLVED_SAME_ACCOUNT_TRADES"
+        return out
+
+    units = sum(row["units"] for row in fills)
+    gross = sum(row["units"] * row["price_cny"] for row in fills)
+    fees_known = all(row["fee_cny"] is not None for row in fills)
+    fees = sum(row["fee_cny"] for row in fills) if fees_known else None
+    debit = gross + fees if fees_known else None
+    proposal = review["proposal"]
+    plan_units = amount(proposal["units"])
+    planned_fill = amount(proposal["fill_price_cny"])
+    mark_at_decision = old["proposed_mark_cny"]
+    if units <= 0 or plan_units <= 0 or planned_fill <= 0 or mark_at_decision != amount(proposal["marked_price_cny"]):
+        raise ValueError("ARCHIVED_PROPOSAL_DOES_NOT_RECONCILE")
+    flags = []
+    if archived["decision"]["action"] != "BUY":
+        flags.append("FILLED_WITHOUT_BUY_DECISION")
+    if review["status"] != "REVIEW_READY":
+        flags.append("FILLED_WITH_REVIEW_LIMITATION")
+    if units > plan_units:
+        flags.append("OVER_PLANNED_QUANTITY")
+    if any(fill["price_cny"] > planned_fill for fill in fills):
+        flags.append("FILL_ABOVE_MODELED_PRICE")
+    out["execution"].update(
+        status="PARTIAL" if units < plan_units else "COMPLETE" if units == plan_units else "OVER_PLANNED",
+        fills=fills, units=units, proposed_units=plan_units, actual_debit_cny=debit,
+        average_fill_cny=gross / units,
+        slippage_to_assumed_price_cny=gross - planned_fill * units, review_flags=flags,
+    )
+    if not fees_known:
+        out["attribution"]["reason"] = "EXECUTION_FEE_EVIDENCE_REQUIRED"
+        return out
+    if len(scope_trades) != len(new_rows):
+        out["attribution"]["reason"] = "PRIOR_TRADE_BACKFILLED_AFTER_DECISION"
+        return out
+    first_day = timestamp(fills[0]["executed_at"]).astimezone(CN).date().isoformat()
+    if any(row["type"] in {"sell", "dividend", "split", "opening"} and row["date"] >= first_day
+           for row in new_rows.values()):
+        out["attribution"]["reason"] = "SALE_OR_CORPORATE_ACTION_REQUIRES_LOT_RECONCILIATION"
+        return out
+    close_mark = ending["marks_cny"].get(symbol)
+    if close_mark is None:
+        out["attribution"]["reason"] = "CLOSING_MARK_REQUIRED"
+        return out
+    mark_evidence = ending["mark_evidence"][symbol]
+    if timestamp(mark_evidence["as_of"]) < timestamp(fills[-1]["executed_at"]):
+        out["attribution"]["reason"] = "CLOSING_MARK_PREDATES_LAST_FILL"
+        return out
+    move = (close_mark - mark_at_decision) * units
+    execution_difference = gross - mark_at_decision * units
+    pnl = move - execution_difference - fees
+    out["attribution"] = {"status": "MARK_TO_MARKET", "scope": "LINKED_OPEN_BUY_LOTS_CNY",
+                          "closing_mark_cny": close_mark, "mark_evidence": mark_evidence,
+                          "pnl_cny": pnl, "return": pnl / debit,
+                          "move_from_decision_mark_cny": move, "fill_vs_decision_mark_cny": execution_difference,
+                          "fees_cny": fees, "fundamental_or_valuation_attribution": "UNKNOWN"}
+    out["benchmark"] = compare_benchmark(benchmark, fills, end_at, pnl)
+    if benchmark is not None:
+        out["evidence"]["benchmark_input_sha256"] = input_digest(benchmark)
+    return out
+
+
+def read_json(path):
+    return json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("decision", type=Path)
+    parser.add_argument("execution", type=Path)
+    parser.add_argument("--opening", type=Path, required=True)
+    parser.add_argument("--closing", type=Path, required=True)
+    parser.add_argument("--benchmark", type=Path)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    args = parser.parse_args()
+    try:
+        report = review_execution(args.decision, args.opening, args.closing, read_json(args.execution),
+                                  config_path=args.config, benchmark=read_json(args.benchmark) if args.benchmark else None)
+        print(encode(report))
+    except AccountEvidenceError as exc:
+        parser.exit(1, f"account evidence unavailable: {exc}\n")
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, DecimalException, OverflowError) as exc:
+        reason = str(exc)
+        parser.exit(1, f"execution review failed: {reason if re.fullmatch(r'[A-Z][A-Z0-9_]{2,80}', reason) else type(exc).__name__}\n")
+
+
+if __name__ == "__main__":
+    main()
