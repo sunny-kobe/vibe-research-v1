@@ -16,7 +16,7 @@ from threading import Event
 from time import monotonic
 from uuid import uuid4
 
-from .calendar import CN, latest_complete_end, phase, previous_trading_day, sessions
+from .calendar import CN, coverage, latest_complete_end, phase, previous_trading_day, sessions
 from .market import (Quote, complete_bars, eastmoney_bars, eastmoney_quote, final_daily_bar,
                      quote_quality, tencent_bars, tencent_quotes)
 from .state import connect, drain, encode, queue, read_summary, send
@@ -29,7 +29,7 @@ LOG = logging.getLogger("vibe-monitor")
 
 
 class Monitor:
-    def __init__(self, config, db_path, ledger, report):
+    def __init__(self, config, db_path, ledger, report, holdings_view=None):
         self.config = config
         self.params = config["engineering_assumptions"]
         self.universe = config["universe"]
@@ -37,6 +37,7 @@ class Monitor:
         self.config_id = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
         self.backoff = {}
         self.stock_api = os.getenv("VIBE_STOCK_API_BIN")
+        self.holdings_view = holdings_view
 
     def source(self, scope, name, fn, validate, attempts):
         key = scope, name
@@ -226,7 +227,7 @@ class Monitor:
                           "underlying_currency": "HKD", "index_code": spec["hk_index"], "index": None, "breadth": None,
                           "iopv": None, "hkd_cny": None, "fx_policy": "CNY per HKD"}
                 stages = evaluate(code, bars or [], quote, "PASS" if quote_gate else "UNKNOWN",
-                                  peers, self.config, evaluated_at, self.ledger, hk, prior_bars)
+                                  peers, self.config, evaluated_at, self.ledger, hk, prior_bars, self.holdings_view)
                 for path, stage in stages.items():
                     stage["evidence"] = {"round_id": rid, "rule_version": self.config["rule_version"],
                                          "implementation_version": self.config["implementation_version"], "quote": asdict(quote) if quote else None,
@@ -261,6 +262,7 @@ class Monitor:
                       "config": self.config, "at": stamp.isoformat(), "status": monitor_status,
                       "session_date": str(day), "latest_valid_quote_at": last_valid, "results": results,
                       "data_health": data_health,
+                      "calendar": {market: coverage(day, market) for market in ("CN", "HK")},
                       "daily": daily, "daily_confirmed": len(daily) == len(candidates),
                       "attempts": [{k: v for k, v in item.items() if k != "raw"} for item in attempts]}
             db.execute("INSERT INTO rounds VALUES (?,?,?)", (rid, stamp.isoformat(), encode(report)))
@@ -336,11 +338,12 @@ def main():
     parser.add_argument("--db", default=os.getenv("VIBE_MONITOR_DB", DEFAULT_DB))
     parser.add_argument("--report", default=os.getenv("VIBE_MONITOR_REPORT", REPORT))
     parser.add_argument("--ledger", default=os.getenv("VIBE_LEDGER_PATH", ROOT / ".local" / "ledger.json"))
+    parser.add_argument("--holdings-view", default=os.getenv("VIBE_HOLDINGS_VIEW"))
     parser.add_argument("--channel", choices=["off", "lark", "macos"], default=os.getenv("VIBE_NOTIFY_CHANNEL", "off"))
     args = parser.parse_args()
     if args.action == "health":
         report = read_summary(args.db)
-        health = {key: report.get(key) for key in ("run_id", "at", "status", "mode", "latest_valid_quote_at")}
+        health = {key: report.get(key) for key in ("run_id", "at", "status", "mode", "latest_valid_quote_at", "calendar")}
         if report:
             health["heartbeat_age_seconds"] = (datetime.now(timezone.utc) - datetime.fromisoformat(report["at"])).total_seconds()
         print(encode(health))
@@ -364,7 +367,7 @@ def main():
     cfg = load_config(args.config)
     if cfg["mode"] == "enabled" and args.channel != "lark":
         parser.error("enabled mode requires a configured idempotent Lark channel")
-    monitor = Monitor(cfg, args.db, args.ledger, args.report)
+    monitor = Monitor(cfg, args.db, args.ledger, args.report, args.holdings_view)
     stopped = Event()
     signal.signal(signal.SIGTERM, lambda *_: stopped.set())
     signal.signal(signal.SIGINT, lambda *_: stopped.set())

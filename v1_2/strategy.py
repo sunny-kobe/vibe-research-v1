@@ -5,7 +5,8 @@ from math import floor, isfinite
 import json
 from pathlib import Path
 
-from .calendar import sessions
+from .calendar import CN, sessions
+from .portfolio import position_code, quantity, reconcile
 
 DEFAULT_CONFIG = Path(__file__).with_name("strategy-v3.5.json")
 
@@ -157,7 +158,7 @@ def same_slot_volume(current, prior):
             "ratios": [bar.volume / old.volume for old, bar in zip(matched, last_four)]}
 
 
-def funding(path, symbol, cfg, now, planned_cost, gap_loss):
+def funding(path, symbol, cfg, now, planned_cost, gap_loss, holdings_view=None):
     """Only an explicitly confirmed local CNY ledger can clear funding."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -191,13 +192,25 @@ def funding(path, symbol, cfg, now, planned_cost, gap_loss):
                 categories[category] += value
         if not all(isfinite(x) and x >= 0 for x in (cash, committed, unallocated_risk, nav, exposure, open_risk, theme_room)):
             raise ValueError("invalid cash or risk values")
-        for key, quantity in positions.items():
-            if key not in invested or not isfinite(float(quantity)) or float(quantity) < 0:
-                raise ValueError("invalid position")
-            if float(quantity) > 0 and cfg["universe"][key].get("category") and not invested[key]:
-                raise ValueError("unreconciled position")
+        for key, shares in positions.items():
+            position_code(key)
+            units = quantity(shares)
+            if key in invested and units and cfg["universe"][key].get("category") and not invested[key]:
+                raise ValueError("unreconciled tactical position")
     except (OSError, TypeError, ValueError, KeyError, OverflowError):
         return {"status": "PENDING_VERIFICATION", "reasons": ["CONFIRMED_LEDGER_REQUIRED"]}
+
+    reconciliation = {"status": "NOT_RECONCILED"}
+    if holdings_view:
+        reconciliation = reconcile(holdings_view, positions, confirmed_at.astimezone(CN).date())
+        if reconciliation["status"] != "MATCHED":
+            return {"status": "PENDING_VERIFICATION", "reasons": reconciliation["reasons"],
+                    "positions_evidence": reconciliation}
+        if data.get("upstream_holdings_sha256") != reconciliation["holdings_sha256"]:
+            return {"status": "PENDING_VERIFICATION", "reasons": ["HOLDINGS_SNAPSHOT_NOT_CONFIRMED"],
+                    "positions_evidence": reconciliation}
+    elif cfg["mode"] == "enabled":
+        return {"status": "PENDING_VERIFICATION", "reasons": ["UPSTREAM_HOLDINGS_VIEW_REQUIRED"]}
 
     instrument = cfg["universe"][symbol]
     category = instrument["category"]
@@ -220,10 +233,11 @@ def funding(path, symbol, cfg, now, planned_cost, gap_loss):
     if gap_loss > min(unallocated_risk, nav * cfg["single_trade_loss_hard_cap"]) or (
             open_risk + gap_loss > nav * cfg["open_loss_cap"]):
         reasons.append("LOSS_BUDGET")
-    return {"status": "REJECTED" if reasons else "PASS", "reasons": reasons}
+    return {"status": "REJECTED" if reasons else "PASS", "reasons": reasons,
+            "positions_evidence": reconciliation}
 
 
-def evaluate(symbol, bars, quote, quote_status, peers, cfg, now, ledger_path, hk=None, prior_bars=()):
+def evaluate(symbol, bars, quote, quote_status, peers, cfg, now, ledger_path, hk=None, prior_bars=(), holdings_view=None):
     p = cfg["engineering_assumptions"]
     instrument = cfg["universe"][symbol]
     results = structures(bars, p)
@@ -288,5 +302,6 @@ def evaluate(symbol, bars, quote, quote_status, peers, cfg, now, ledger_path, hk
             result["status"] = "REJECTED"
             continue
         result["status"] = "TECHNICAL_TRIGGER"
-        result["funding"] = funding(ledger_path, symbol, cfg, now, risk["planned_cost_cny"], risk["gap_loss_cny"])
+        result["funding"] = funding(ledger_path, symbol, cfg, now, risk["planned_cost_cny"],
+                                    risk["gap_loss_cny"], holdings_view)
     return results
