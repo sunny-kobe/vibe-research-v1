@@ -56,7 +56,7 @@ def main() -> None:
         "risk": {"path": rel(run_root / "risk" / "reference-risk.json"), "status": risk.get("status")},
         "limits": [
             "ETF 历史估值分位与估值+趋势策略没有真实数据端点",
-            "ETF 成分权重与历史成分变化没有真实数据端点",
+            "ETF 穿透依赖已接入的公开申报，历史持仓演变与完整行业敞口仍待核验",
             "现金分红和现金收益未接入，回测为价格口径",
             "实时 S1 由独立 V1.2 Worker 负责，收盘价格诊断为 NOT_VERIFIED",
         ],

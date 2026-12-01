@@ -58,7 +58,11 @@ def test_dashboard_chromium_and_missing_fields(tmp_path):
         key: {"path": f"runs/current/{path}"} for key, path in paths.items()})
     dump(run / paths["backtests"], {"results": [{"symbol": "TEST-ETF", "metrics": {"total_return": .1}}]})
     dump(run / paths["shadow"], {"results": [{"symbol": "TEST-ETF", "stages": {"S1-B": {"status": "NOT_VERIFIED"}}}]})
-    dump(run / paths["risk"], {"risk_xray": {"inputs": {"aligned_days": 90}}})
+    dump(run / paths["risk"], {"risk_xray": {"inputs": {"aligned_days": 90}},
+         "lookthrough": {"disclosures": {"identified_equity_weight": "0.9953", "overlap": [
+             {"funds": ["QQQM", "VOO"], "known_overlap": "0.5591", "as_of": ["2026-08-31", "2026-09-30"]},
+             {"funds": ["VOO", "TEST-ETF"], "known_overlap": None},
+         ]}}})
     dump(tmp_path / "outputs/v1_2/latest.json", {
         "run_id": "monitor-fixture", "report_version": "1.2", "rule_version": "V3.5",
         "latest_valid_quote_at": "2026-12-01T16:15:00+08:00", "results": {"TEST-ETF": None},
@@ -74,6 +78,8 @@ def test_dashboard_chromium_and_missing_fields(tmp_path):
         assert "S1-A" in page.locator("#shadow").inner_text()
         assert "S1-B" in page.locator("#shadow").inner_text()
         assert "90" in page.locator("#risk").inner_text()
+        assert "99.53%" in page.locator("#risk").inner_text()
+        assert "披露重叠下限 55.91% · 持仓日期 2026-08-31 / 2026-09-30" in page.locator("#risk").inner_text()
         assert "UNKNOWN" in page.locator("#risk").inner_text()
 
 
@@ -81,6 +87,8 @@ def test_dashboard_chromium_and_missing_fields(tmp_path):
 def test_dashboard_chromium_real_latest_pointers():
     pointer = json.loads((ROOT / "outputs/v1_1/latest.json").read_text())
     latest = json.loads((ROOT / "outputs/v1_2/latest.json").read_text())
+    audit = json.loads((ROOT / "outputs/v1_1" / pointer["summary_path"]).read_text())
+    risk = json.loads((ROOT / "outputs/v1_1" / audit["risk"]["path"]).read_text())
     with browser_page(ROOT) as page:
         assert pointer["run_id"] in page.locator("#meta").inner_text()
         assert latest["run_id"] in page.locator("#monitor").inner_text()
@@ -89,5 +97,8 @@ def test_dashboard_chromium_real_latest_pointers():
         assert page.locator("#backtests tbody tr").count() > 0
         assert page.locator("#shadow tbody tr").count() > 0
         assert page.locator("#risk tbody tr").count() > 0
+        if risk.get("lookthrough", {}).get("disclosures"):
+            assert "已识别公司敞口" in page.locator("#risk").inner_text()
+            assert "QQQM / VOO" in page.locator("#risk").inner_text()
         assert "S1-A" in page.locator("#shadow").inner_text()
         assert "S1-B" in page.locator("#shadow").inner_text()

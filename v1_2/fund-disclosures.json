@@ -1,0 +1,73 @@
+{
+  "cn_quarterly_top10": {
+    "159915": {
+      "as_of": "2026-09-30",
+      "published": "2026-10-27",
+      "source": "https://static.cninfo.com.cn/finalpage/2026-10-27/1225626841.PDF#page=11",
+      "source_sha256": "d41908dc95505facec8bc009a1a8c42d8995607d965ea2b4ffad463bbdba59f7",
+      "positions": {
+        "300750": ["宁德时代", "13.85"],
+        "300308": ["中际旭创", "12.78"],
+        "300502": ["新易盛", "8.85"],
+        "300059": ["东方财富", "4.17"],
+        "300394": ["天孚通信", "2.96"],
+        "300408": ["三环集团", "2.68"],
+        "300476": ["胜宏科技", "2.34"],
+        "300274": ["阳光电源", "2.23"],
+        "300604": ["长川科技", "1.98"],
+        "300124": ["汇川技术", "1.90"]
+      }
+    },
+    "159819": {
+      "as_of": "2026-09-30",
+      "published": "2026-10-27",
+      "source": "https://static.cninfo.com.cn/finalpage/2026-10-27/1225626787.PDF#page=10",
+      "source_sha256": "4a202ca4cb6044e58b2333371426f7125f23ccf241feb107190d611437c72815",
+      "positions": {
+        "688256": ["寒武纪", "9.07"],
+        "300502": ["新易盛", "8.45"],
+        "688008": ["澜起科技", "8.03"],
+        "300308": ["中际旭创", "7.86"],
+        "688041": ["海光信息", "7.30"],
+        "002415": ["海康威视", "4.11"],
+        "603019": ["中科曙光", "4.03"],
+        "300857": ["协创数据", "2.98"],
+        "002281": ["光迅科技", "2.76"],
+        "688521": ["芯原股份", "2.50"]
+      }
+    },
+    "515880": {
+      "as_of": "2026-09-30",
+      "published": "2026-10-27",
+      "source": "https://www.sse.com.cn/disclosure/fund/announcement/c/new/2026-10-27/515880_20261027_EN9R.pdf#page=12",
+      "source_sha256": null,
+      "positions": {
+        "300502": ["新易盛", "14.35"],
+        "300308": ["中际旭创", "13.33"],
+        "601138": ["工业富联", "10.59"],
+        "300394": ["天孚通信", "7.83"],
+        "600487": ["亨通光电", "4.96"],
+        "000063": ["中兴通讯", "4.52"],
+        "600522": ["中天科技", "3.90"],
+        "002281": ["光迅科技", "3.66"],
+        "603083": ["剑桥科技", "2.59"],
+        "300548": ["长芯博创", "2.37"]
+      }
+    }
+  },
+  "sector_classification": {
+    "source": "https://www.sec.gov/Archives/edgar/data/36405/000003640526000657/vg_500index.htm",
+    "published": "2026-11-27",
+    "sectors": {
+      "LEI:549300S4KLFTLO7GSQ80": "Information Technology",
+      "LEI:HWUPKR0MPOU8FGXBT394": "Information Technology",
+      "LEI:INR2EJN1ERAN0W5ZP974": "Information Technology",
+      "LEI:549300WV6GIDOZJTV909": "Information Technology",
+      "LEI:B3DXGBC8GAIYWI2Z0172": "Information Technology",
+      "LEI:R2I72C950HOYXII45366": "Information Technology",
+      "LEI:5493006MHB84DD0ZWV18": "Communication Services",
+      "LEI:BQ4BKCS1HXDV9HN80Z93": "Communication Services",
+      "LEI:ZXTILKJKG63JELOEG630": "Consumer Discretionary"
+    }
+  }
+}

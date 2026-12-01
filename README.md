@@ -141,6 +141,25 @@ python -m v1_2.performance .local/history/manifest.json
 
 报告先逐区间核对每个账户、每个币种的期初现金加流水是否等于期末现金。通过后提供估值序列、扣除净出入金的人民币投资盈亏、TWR 和资金加权收益 XIRR。估值点视为该时点的资金已入账。缺少资金流时点估值时只给链式 Modified Dietz 近似值，按区间内实际时间做权重。XIRR 复用上游按中国时区归日及 365 天年化的求解器，多次符号切换的资金序列暂不发布单一 XIRR。现金对账验证金额一致性，流水的范围和分类依赖已确认的账单。[CFA Institute 收益计算说明](https://www.gipsstandards.org/standards/gips-standards-for-firms/gips-standards-handbook-for-firms/)
 
+### ETF 穿透与组合重叠
+
+用公开披露查看公司敞口、基金之间的已披露重叠、投资归属国与行业覆盖。报告区分基金实际持仓和未覆盖权重，支持两条输入路径。
+
+```sh
+# 用公开参考组合核查
+python -m v1_2.exposure --disclosures .local/fund-filings
+
+# 用历史收益清单里一个已确认的估值点。将该点单独保存为 point.json。
+python -m v1_2.exposure --disclosures .local/fund-filings --checkpoint .local/history/point.json
+```
+
+也可用 `--portfolio` 读取一份本地十进制权重 JSON，例如 `{"159915":".40","159819":".30","515880":".30"}`。现金用键 `__CASH__`，总权重须为 1。个人报告含敞口与快照指纹，留在本地。使用 `--checkpoint` 时，报告日期来自已对账的估值点，权重直接用同一估值的人民币市值计算。
+
+- 公开案例采用原风险面板的 VOO 35%、QQQM 35%、NVDA 15%、GOOGL 15%。手动保存 SEC 完整申报为 `VOO.txt` 和 `QQQM.txt`。解析时校验基金系列、净资产分母、持仓日和申报日。复核样本可从下面两份公开文件下载。[VOO 原始申报](https://www.sec.gov/Archives/edgar/data/36405/000003640526000657/0000036405-26-000657.txt) · [QQQM 原始申报](https://www.sec.gov/Archives/edgar/data/1378872/000137887226001969/0001378872-26-001969.txt)
+- SEC 记录按披露 LEI 归并发行人，可用跨申报的一致 CUSIP 补身份。已公开的 A 股季报覆盖 159915、159819、515880 的前十大，按境内证券代码识别。跨上市地同一公司和缺少可信身份的证券暂留为未分配。行业仅显示已核验分类，投资归属国沿用申报口径。
+- 重叠是共同发行人权重逐项取较小值后求和，保留两只基金各自的持仓日。报告不把部分披露重标为 100%。默认最多接纳 120 天前的持仓，且已在报告日公布。可用 `--max-age-days` 调整研究时效。衍生品、现金工具与未披露成分保留缺口。
+- 设置 `VIBE_FUND_DISCLOSURES=.local/fund-filings` 再运行 `python -m v1_1.run_audit`，公开参考风险页会显示已识别公司敞口和基金披露重叠。账户估值点不会写入该公开参考页。
+
 ```sh
 python -m playwright install chromium
 python -m pytest -q v1_1/tests v1_2/tests

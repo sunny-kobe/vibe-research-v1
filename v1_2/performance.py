@@ -12,9 +12,8 @@ from math import isfinite
 import json
 from pathlib import Path
 
-from .accounts import CURRENCIES, amount, unique_object, value_snapshot
+from .accounts import AccountEvidenceError, CURRENCIES, amount, read_checkpoint, timestamp, unique_object
 from .calendar import CN
-from .portfolio import reconcile
 from .state import encode
 
 EXTERNAL = {"deposit", "withdraw"}
@@ -48,13 +47,6 @@ class Checkpoint:
     cash: dict
     fx: dict
     evidence: dict = field(default_factory=dict)
-
-
-def timestamp(value):
-    instant = datetime.fromisoformat(value)
-    if instant.utcoffset() is None:
-        raise PerformanceEvidenceError("TIMEZONE_REQUIRED")
-    return instant.astimezone(timezone.utc)
 
 
 def read_journal(raw, max_age):
@@ -221,31 +213,11 @@ def load_report(manifest_path, max_age, now):
 
     points, scope = [], None
     for entry in manifest["checkpoints"]:
-        at = timestamp(entry["at"])
-        ledger = json.loads((root / entry["ledger"]).read_bytes(), object_pairs_hook=unique_object)
-        if ledger["confirmed"] is not True or not at <= timestamp(ledger["confirmed_at"]) <= now:
-            raise PerformanceEvidenceError("CHECKPOINT_LEDGER_CONFIRMATION_REQUIRED")
-        if ledger["currency"] != "CNY" or ledger["global_book_complete"] is not True or ledger["leverage"] is not False:
-            raise PerformanceEvidenceError("CHECKPOINT_SCOPE_UNCONFIRMED")
-        if scope is not None and ledger["account_scope"] != scope:
+        at, point_scope, values, evidence = read_checkpoint(entry, root, max_age, now)
+        if scope is not None and point_scope != scope:
             raise PerformanceEvidenceError("CHECKPOINT_ACCOUNT_SCOPE_CHANGED")
-        scope = ledger["account_scope"]
-        view = root / entry["holdings_view"]
-        review = reconcile(view, ledger["positions"], at.astimezone(CN).date())
-        if review["status"] != "MATCHED" or review["holdings_sha256"] != ledger["upstream_holdings_sha256"]:
-            raise PerformanceEvidenceError("CHECKPOINT_HOLDINGS_UNRECONCILED")
-        fingerprint = ledger["account_snapshot_sha256"]
-        if not isinstance(fingerprint, str) or len(fingerprint) != 64:
-            raise PerformanceEvidenceError("CHECKPOINT_ACCOUNT_SNAPSHOT_UNCONFIRMED")
-        status, values = value_snapshot(
-            root / entry["accounts_snapshot"], view, review["holdings_sha256"], scope,
-            None, ledger["positions"], at - max_age, at, fingerprint,
-            historical_checkpoint=True,
-        )
-        if values is None:
-            raise PerformanceEvidenceError(status["reason"])
-        points.append(Checkpoint(at, values["nav_cny"], values["native_cash"], values["fx_rates"],
-                                 {"holdings_sha256": review["holdings_sha256"], "accounts_sha256": fingerprint}))
+        scope = point_scope
+        points.append(Checkpoint(at, values["nav_cny"], values["native_cash"], values["fx_rates"], evidence))
     report = build_report(points, list(read_journal(journal, max_age)), scope)
     return {**report, "cash_journal_sha256": journal_hash}
 
@@ -261,7 +233,7 @@ def main():
         max_age = timedelta(seconds=load_config(args.config)["engineering_assumptions"]["ledger_max_age_seconds"])
         print(encode(load_report(args.manifest, max_age, datetime.now(timezone.utc))))
     except (OSError, TypeError, KeyError, ValueError, AttributeError, DecimalException, OverflowError, csv.Error) as exc:
-        reason = str(exc) if isinstance(exc, PerformanceEvidenceError) else "PERFORMANCE_INPUT_INVALID_OR_UNAVAILABLE"
+        reason = str(exc) if isinstance(exc, (PerformanceEvidenceError, AccountEvidenceError)) else "PERFORMANCE_INPUT_INVALID_OR_UNAVAILABLE"
         print(encode({"status": "UNRECONCILED", "reason": reason}))
         raise SystemExit(1)
 

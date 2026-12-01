@@ -192,12 +192,50 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
             raise ValueError("invalid derived NAV")
         values = {"available_cny": usable_cny, "cash_cny": cash_cny, "nav_cny": nav_cny, "securities_cny": securities_cny}
         if historical_checkpoint:
-            values.update(native_cash=native_cash, fx_rates=rates)
+            values.update(
+                native_cash=native_cash, fx_rates=rates,
+                positions_cny={symbol: units * quotes[symbol][0] * rates[quotes[symbol][1]]
+                               for symbol, units in totals_by_symbol.items()},
+            )
         return {"status": "RECONCILED", "snapshot_sha256": fingerprint, "account_count": len(scope)}, values
     except AccountEvidenceError as exc:
         return {"status": "UNRECONCILED", "reason": str(exc)}, None
     except (OSError, KeyError, TypeError, ValueError, AttributeError, DecimalException, OverflowError):
         return {"status": "UNKNOWN", "reason": "ACCOUNT_SNAPSHOT_INVALID_OR_UNAVAILABLE"}, None
+
+
+def timestamp(value):
+    instant = datetime.fromisoformat(value)
+    if instant.utcoffset() is None:
+        raise AccountEvidenceError("TIMEZONE_REQUIRED")
+    return instant.astimezone(timezone.utc)
+
+
+def read_checkpoint(entry, root, max_age, now):
+    """Revalue an archived, manually confirmed account checkpoint."""
+    at = timestamp(entry["at"])
+    ledger = json.loads((root / entry["ledger"]).read_bytes(), object_pairs_hook=unique_object)
+    if ledger["confirmed"] is not True or not at <= timestamp(ledger["confirmed_at"]) <= now:
+        raise AccountEvidenceError("CHECKPOINT_LEDGER_CONFIRMATION_REQUIRED")
+    if ledger["currency"] != "CNY" or ledger["global_book_complete"] is not True or ledger["leverage"] is not False:
+        raise AccountEvidenceError("CHECKPOINT_SCOPE_UNCONFIRMED")
+    scope = ledger["account_scope"]
+    view = root / entry["holdings_view"]
+    review = reconcile(view, ledger["positions"], at.astimezone(CN).date())
+    if review["status"] != "MATCHED" or review["holdings_sha256"] != ledger["upstream_holdings_sha256"]:
+        raise AccountEvidenceError("CHECKPOINT_HOLDINGS_UNRECONCILED")
+    fingerprint = ledger["account_snapshot_sha256"]
+    if not isinstance(fingerprint, str) or len(fingerprint) != 64:
+        raise AccountEvidenceError("CHECKPOINT_ACCOUNT_SNAPSHOT_UNCONFIRMED")
+    status, values = value_snapshot(
+        root / entry["accounts_snapshot"], view, review["holdings_sha256"], scope,
+        None, ledger["positions"], at - max_age, at, fingerprint,
+        historical_checkpoint=True,
+    )
+    if values is None:
+        raise AccountEvidenceError(status["reason"])
+    evidence = {"holdings_sha256": review["holdings_sha256"], "accounts_sha256": fingerprint}
+    return at, scope, values, evidence
 
 
 def main():

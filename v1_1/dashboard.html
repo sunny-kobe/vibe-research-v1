@@ -84,11 +84,21 @@ async function research() {
   render('shadow', signals.length ? table(['标的', '总体', ...stages], signals.map(row =>
     [row?.symbol, row?.status, ...stages.map(key => row?.stages?.[key]?.status)])) : unknown);
   const rx = risk?.risk_xray;
-  render('risk', rx ? table(['指标', '结果'], [
+  const exposure = risk?.lookthrough?.disclosures;
+  const riskRows = rx ? [
     ['共同交易日', rx.inputs?.aligned_days], ['HHI', rx.concentration?.hhi],
     ['有效持仓数', decimal(rx.concentration?.effective_n)],
     ['年化波动', pct(rx.volatility?.annualized_vol)], ['最大回撤', pct(rx.drawdown?.max_drawdown)],
-  ]) : unknown);
+  ] : [];
+  if (exposure) {
+    riskRows.push(['已识别公司敞口', exposure.identified_equity_weight == null ? unknown : pct(Number(exposure.identified_equity_weight))]);
+    for (const pair of rows(exposure.overlap)) {
+      const detail = pair?.known_overlap == null ? unknown :
+        '披露重叠下限 ' + pct(Number(pair.known_overlap)) + ' · 持仓日期 ' + rows(pair.as_of).join(' / ');
+      riskRows.push([rows(pair?.funds).join(' / '), detail]);
+    }
+  }
+  render('risk', riskRows.length ? table(['指标', '结果'], riskRows) : unknown);
 }
 async function monitoring() {
   const report = await get('../outputs/v1_2/latest.json');
