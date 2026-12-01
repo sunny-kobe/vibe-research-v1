@@ -60,19 +60,52 @@ python -m v1_2.monitor health --db work/v1_2/backup/recovered.sqlite3
 ## 配置、台账与测试通知
 
 - [策略配置](v1_2/strategy-v3.5.json) 记录 V3.5 目标、正式条款核对状态和工程假设。用 `VIBE_MONITOR_CONFIG` 指向本地副本。正式通知同时要求规则、真实盘中数据及手机通知验收通过。
-- `VIBE_LEDGER_PATH` 默认为 `.local/ledger.json`。台账只有在用户确认并字段齐全时才可审核。字段包括 `confirmed`、带时区的 `confirmed_at`、`currency`、`cash_cny`、`pending_cny`、`remaining_loss_budget_cny`、`global_nav_cny`、`global_equity_cny`、`open_risk_cny`、`remaining_theme_budget_cny`、`global_book_complete`、`leverage`、`positions`（代码到数量）和 `fills`（含 `symbol` 和 `deployed_cny` 的本轮已确认投入，卖出不冲减）。台账限制文件权限并保存在忽略目录。
+- `VIBE_LEDGER_PATH` 默认为 `.local/ledger.json`。确认字段包括 `confirmed`、带时区的 `confirmed_at`、`currency`（CNY）、`global_book_complete`、`leverage`、`positions`（证券及合计数量）、`fills`（每笔含 `symbol`、`deployed_cny`，本轮卖出仍占累计额度）及风险额度 `pending_cny`、`remaining_loss_budget_cny`、`open_risk_cny`、`remaining_theme_budget_cny`。其中 `pending_cny` 只录入尚未从券商可用现金扣除的计划预留。旧字段 `cash_cny`、`global_nav_cny`、`global_equity_cny` 仍可供无账户快照的 Shadow 审核。
 - `VIBE_STOCK_API_BIN` 可指定本地 stock-api 2.7.5。其核验过的行情响应缺少完整时间戳和盘口，只记录补充证据。
 - `python -m v1_2.monitor notify-test --channel macos --db work/v1_2/notify-test.db` 提交一条系统测试通知。使用已配置的飞书 bot 时，将 `VIBE_LARK_USER_ID` 设为自己的受控收件人，再指定 `--channel lark`。Mac 或飞书提交回执与手机实际送达分别验收。
 
-证券持仓可以与上游工作台只读对账。命令只连接本机回环地址，用已有工作台的 `api.token` 授权读取。每次保存至新私有文件。确认来源和数量后，将对账返回的 `holdings_sha256` 写入本地台账的 `upstream_holdings_sha256`，并用 `VIBE_HOLDINGS_VIEW` 指向该快照。正式模式缺少匹配并已确认的快照时，资金审核保持待核验。现金、真实账户覆盖及全球风险仍需独立确认。
+### 账户证据与资金审核
+
+上游持仓读取只连接本机回环地址。账户快照由本地对账数据提供，整个工作流使用用户确认的范围，确认权益和现金来源需能回溯。以下命令分别检查证券合计和账户快照，`accounts` 输出的总额只用于本地复核。
 
 ```sh
 python -m v1_2.portfolio export --token-file "$VIBE_RESEARCH_HOME/.local/api.token" .local/holdings-snapshot.json
 python -m v1_2.portfolio reconcile .local/holdings-snapshot.json .local/ledger.json
-VIBE_HOLDINGS_VIEW=.local/holdings-snapshot.json python -m v1_2.monitor once
+python -m v1_2.accounts .local/accounts.json .local/holdings-snapshot.json .local/ledger.json
 ```
 
-工作台配置了自定义数据目录或端口时，使用实际 token 文件及 `--port`。上游视图包含私人交易信息，保留在忽略目录。
+- 工作台有自定义端口时用 `--port`，token 路径跟随工作台实际数据目录。导出的交易流水和账户快照保留在私有忽略目录。
+- 台账用 `account_scope` 明确列出全部账户，格式为账户别名到 `broker` 或 `bank` 的映射。券商别名与上游交易行的 `account` 一致，且用 `funding_account` 指定该策略实际使用的券商。按账户核对上游流水，合计数量同时与台账和上游持仓视图核对。
+- `accounts.json` 根字段为 `version: 1`、`accounts`、`marks`、`fx_cny_per_unit`。以下为字段格式示意，示意的金额与日期不代表真实账户。
+
+```json
+{
+  "version": 1,
+  "accounts": {
+    "broker-alias": {
+      "as_of": "2026-12-01T10:00:00+08:00",
+      "source_ref": "statement-reference",
+      "long_only": true,
+      "positions": {"VOO": "2.5"},
+      "cash": {"CNY": {"total": "25000.00", "available": "24000.00"}}
+    }
+  },
+  "marks": {
+    "VOO": {"as_of": "2026-12-01T09:59:00+08:00", "source_ref": "price-reference", "currency": "USD", "price": "400"}
+  },
+  "fx_cny_per_unit": {
+    "USD": {"as_of": "2026-12-01T09:59:00+08:00", "source_ref": "fx-reference", "rate": "7"}
+  }
+}
+```
+
+支持 CNY、HKD、USD。现金总额与证券市值按汇率折为人民币并计算净值。权益上限暂按证券市值全额计入，资金预留只用指定券商的 CNY 可用现金。快照只覆盖已确认的纯现金与无杠杆多头证券，尚未覆盖负债、现金流对账或收益归因。
+
+复核后将 `holdings_sha256` 与 `snapshot_sha256` 分别写入台账的 `upstream_holdings_sha256` 和 `account_snapshot_sha256`。正式模式要求两份已绑定的证据都新鲜、匹配。账户范围、持仓、行情、汇率缺失或过期时，资金审核保持待核验。资金审核输出只记录证据状态和指纹。
+
+```sh
+VIBE_HOLDINGS_VIEW=.local/holdings-snapshot.json VIBE_ACCOUNTS_SNAPSHOT=.local/accounts.json python -m v1_2.monitor once
+```
 
 ```sh
 python -m playwright install chromium
@@ -80,6 +113,9 @@ python -m pytest -q v1_1/tests v1_2/tests
 
 # 读取本机真实的报告再跑 Chromium 验收，可叠加 VIBE_BROWSER_CHROME=1 使用已安装的 Chrome。
 VIBE_BROWSER_REAL_REPORTS=1 python -m pytest -q v1_2/tests/test_dashboard.py
+
+# 在已安装上游 Node 依赖的目录，用真实本地 API 和隔离的合成数据测试账户链路。
+VIBE_TEST_UPSTREAM_HOME="$VIBE_RESEARCH_HOME" python -m pytest -q v1_2/tests/test_accounts_integration.py
 
 # 在独立验证环境安装上游完整依赖，再执行上游套件。
 python -m pip install -r Vibe-Research/.agents/skills/data-access/scripts/requirements.txt

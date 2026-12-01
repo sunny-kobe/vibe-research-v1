@@ -54,10 +54,13 @@ def test_funding_requires_exact_holdings_snapshot_and_separate_cash_evidence(tmp
     assert result["reasons"] == ["HOLDINGS_SNAPSHOT_NOT_CONFIRMED"]
     data["upstream_holdings_sha256"] = result["positions_evidence"]["holdings_sha256"]
     dump(ledger_path, data)
-    assert funding(*args, holdings_path)["status"] == "PASS"
+    assert funding(*args, holdings_path)["reasons"] == ["ACCOUNT_SNAPSHOT_REQUIRED"]
+    cfg["mode"] = "shadow"
+    assert funding(*args, holdings_path)["account_evidence"]["status"] == "MANUAL_ONLY"
+    cfg["mode"] = "enabled"
     view["trades"].append({"date": "2026-12-01"})
     dump(holdings_path, view)
     assert funding(*args, holdings_path)["reasons"] == ["HOLDINGS_SNAPSHOT_NOT_CONFIRMED"]
-    del data["cash_cny"]
+    del data["pending_cny"]
     dump(ledger_path, data)
     assert funding(*args, holdings_path)["status"] == "PENDING_VERIFICATION"

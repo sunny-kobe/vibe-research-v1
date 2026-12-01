@@ -1,10 +1,11 @@
 """Deterministic, versioned S1 engineering assumptions."""
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from math import floor, isfinite
 import json
 from pathlib import Path
 
+from .accounts import amount, value_snapshot
 from .calendar import CN, sessions
 from .portfolio import position_code, quantity, reconcile
 
@@ -158,7 +159,7 @@ def same_slot_volume(current, prior):
             "ratios": [bar.volume / old.volume for old, bar in zip(matched, last_four)]}
 
 
-def funding(path, symbol, cfg, now, planned_cost, gap_loss, holdings_view=None):
+def funding(path, symbol, cfg, now, planned_cost, gap_loss, holdings_view=None, accounts_snapshot=None):
     """Only an explicitly confirmed local CNY ledger can clear funding."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -168,13 +169,11 @@ def funding(path, symbol, cfg, now, planned_cost, gap_loss, holdings_view=None):
             0 <= elapsed <= cfg["engineering_assumptions"]["ledger_max_age_seconds"]
         ):
             raise ValueError("ledger missing confirmation or expired")
-        cash = float(data["cash_cny"])
-        committed = float(data["pending_cny"])
-        unallocated_risk = float(data["remaining_loss_budget_cny"])
-        nav, exposure = float(data["global_nav_cny"]), float(data["global_equity_cny"])
-        open_risk = float(data["open_risk_cny"])
-        theme_room = float(data["remaining_theme_budget_cny"])
-        if data["global_book_complete"] is not True or nav <= 0 or data["leverage"] is not False:
+        committed, unallocated_risk, open_risk, theme_room = (
+            float(amount(data[key])) for key in ("pending_cny", "remaining_loss_budget_cny",
+                                                 "open_risk_cny", "remaining_theme_budget_cny")
+        )
+        if data["global_book_complete"] is not True or data["leverage"] is not False:
             raise ValueError("global risk evidence missing")
         fills = data["fills"]
         positions = data["positions"]
@@ -183,14 +182,14 @@ def funding(path, symbol, cfg, now, planned_cost, gap_loss, holdings_view=None):
         invested = {key: 0.0 for key in cfg["universe"]}
         categories = {key: 0.0 for key in cfg["category_caps_cny"]}
         for fill in fills:
-            code, value = fill["symbol"], float(fill["deployed_cny"])
+            code, value = fill["symbol"], float(amount(fill["deployed_cny"]))
             if code not in invested or not isfinite(value) or value < 0:
                 raise ValueError("invalid fill")
             invested[code] += value
             category = cfg["universe"][code].get("category")
             if category in categories:
                 categories[category] += value
-        if not all(isfinite(x) and x >= 0 for x in (cash, committed, unallocated_risk, nav, exposure, open_risk, theme_room)):
+        if min(committed, unallocated_risk, open_risk, theme_room) < 0:
             raise ValueError("invalid cash or risk values")
         for key, shares in positions.items():
             position_code(key)
@@ -211,6 +210,36 @@ def funding(path, symbol, cfg, now, planned_cost, gap_loss, holdings_view=None):
                     "positions_evidence": reconciliation}
     elif cfg["mode"] == "enabled":
         return {"status": "PENDING_VERIFICATION", "reasons": ["UPSTREAM_HOLDINGS_VIEW_REQUIRED"]}
+
+    account_evidence = {"status": "MANUAL_ONLY"}
+    if accounts_snapshot:
+        if reconciliation["status"] != "MATCHED":
+            return {"status": "PENDING_VERIFICATION", "reasons": ["UPSTREAM_HOLDINGS_VIEW_REQUIRED"]}
+        fingerprint = data.get("account_snapshot_sha256")
+        if not isinstance(fingerprint, str) or len(fingerprint) != 64:
+            return {"status": "PENDING_VERIFICATION", "reasons": ["ACCOUNT_SNAPSHOT_NOT_CONFIRMED"]}
+        account_evidence, balances = value_snapshot(
+            accounts_snapshot, holdings_view, reconciliation["holdings_sha256"],
+            data.get("account_scope"), data.get("funding_account"), positions,
+            now - timedelta(seconds=cfg["engineering_assumptions"]["ledger_max_age_seconds"]),
+            confirmed_at, fingerprint,
+        )
+        if balances is None:
+            return {"status": "PENDING_VERIFICATION", "reasons": [account_evidence["reason"]],
+                    "positions_evidence": reconciliation, "account_evidence": account_evidence}
+        cash, nav, exposure = map(float, (balances["available_cny"], balances["nav_cny"], balances["securities_cny"]))
+    elif cfg["mode"] == "enabled":
+        return {"status": "PENDING_VERIFICATION", "reasons": ["ACCOUNT_SNAPSHOT_REQUIRED"],
+                "positions_evidence": reconciliation}
+    else:
+        try:
+            cash, nav, exposure = (float(amount(data[key])) for key in (
+                "cash_cny", "global_nav_cny", "global_equity_cny",
+            ))
+        except (KeyError, ValueError):
+            return {"status": "PENDING_VERIFICATION", "reasons": ["MANUAL_BALANCES_REQUIRED"]}
+        if min(cash, exposure) < 0 or nav <= 0:
+            return {"status": "PENDING_VERIFICATION", "reasons": ["MANUAL_BALANCES_REQUIRED"]}
 
     instrument = cfg["universe"][symbol]
     category = instrument["category"]
@@ -234,10 +263,10 @@ def funding(path, symbol, cfg, now, planned_cost, gap_loss, holdings_view=None):
             open_risk + gap_loss > nav * cfg["open_loss_cap"]):
         reasons.append("LOSS_BUDGET")
     return {"status": "REJECTED" if reasons else "PASS", "reasons": reasons,
-            "positions_evidence": reconciliation}
+            "positions_evidence": reconciliation, "account_evidence": account_evidence}
 
 
-def evaluate(symbol, bars, quote, quote_status, peers, cfg, now, ledger_path, hk=None, prior_bars=(), holdings_view=None):
+def evaluate(symbol, bars, quote, quote_status, peers, cfg, now, ledger_path, hk=None, prior_bars=(), holdings_view=None, accounts_snapshot=None):
     p = cfg["engineering_assumptions"]
     instrument = cfg["universe"][symbol]
     results = structures(bars, p)
@@ -303,5 +332,5 @@ def evaluate(symbol, bars, quote, quote_status, peers, cfg, now, ledger_path, hk
             continue
         result["status"] = "TECHNICAL_TRIGGER"
         result["funding"] = funding(ledger_path, symbol, cfg, now, risk["planned_cost_cny"],
-                                    risk["gap_loss_cny"], holdings_view)
+                                    risk["gap_loss_cny"], holdings_view, accounts_snapshot)
     return results

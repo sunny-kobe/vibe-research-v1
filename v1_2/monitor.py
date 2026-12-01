@@ -29,7 +29,7 @@ LOG = logging.getLogger("vibe-monitor")
 
 
 class Monitor:
-    def __init__(self, config, db_path, ledger, report, holdings_view=None):
+    def __init__(self, config, db_path, ledger, report, holdings_view=None, accounts_snapshot=None):
         self.config = config
         self.params = config["engineering_assumptions"]
         self.universe = config["universe"]
@@ -38,6 +38,7 @@ class Monitor:
         self.backoff = {}
         self.stock_api = os.getenv("VIBE_STOCK_API_BIN")
         self.holdings_view = holdings_view
+        self.accounts_snapshot = accounts_snapshot
 
     def source(self, scope, name, fn, validate, attempts):
         key = scope, name
@@ -227,7 +228,8 @@ class Monitor:
                           "underlying_currency": "HKD", "index_code": spec["hk_index"], "index": None, "breadth": None,
                           "iopv": None, "hkd_cny": None, "fx_policy": "CNY per HKD"}
                 stages = evaluate(code, bars or [], quote, "PASS" if quote_gate else "UNKNOWN",
-                                  peers, self.config, evaluated_at, self.ledger, hk, prior_bars, self.holdings_view)
+                                  peers, self.config, evaluated_at, self.ledger, hk, prior_bars, self.holdings_view,
+                                  self.accounts_snapshot)
                 for path, stage in stages.items():
                     stage["evidence"] = {"round_id": rid, "rule_version": self.config["rule_version"],
                                          "implementation_version": self.config["implementation_version"], "quote": asdict(quote) if quote else None,
@@ -339,6 +341,7 @@ def main():
     parser.add_argument("--report", default=os.getenv("VIBE_MONITOR_REPORT", REPORT))
     parser.add_argument("--ledger", default=os.getenv("VIBE_LEDGER_PATH", ROOT / ".local" / "ledger.json"))
     parser.add_argument("--holdings-view", default=os.getenv("VIBE_HOLDINGS_VIEW"))
+    parser.add_argument("--accounts-snapshot", default=os.getenv("VIBE_ACCOUNTS_SNAPSHOT"))
     parser.add_argument("--channel", choices=["off", "lark", "macos"], default=os.getenv("VIBE_NOTIFY_CHANNEL", "off"))
     args = parser.parse_args()
     if args.action == "health":
@@ -367,7 +370,7 @@ def main():
     cfg = load_config(args.config)
     if cfg["mode"] == "enabled" and args.channel != "lark":
         parser.error("enabled mode requires a configured idempotent Lark channel")
-    monitor = Monitor(cfg, args.db, args.ledger, args.report, args.holdings_view)
+    monitor = Monitor(cfg, args.db, args.ledger, args.report, args.holdings_view, args.accounts_snapshot)
     stopped = Event()
     signal.signal(signal.SIGTERM, lambda *_: stopped.set())
     signal.signal(signal.SIGINT, lambda *_: stopped.set())
