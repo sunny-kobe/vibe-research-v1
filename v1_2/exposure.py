@@ -1,9 +1,8 @@
 """Combine direct equity and disclosed fund holdings by issuer."""
 import argparse
 from collections import defaultdict
-from csv import Error as CsvError
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, DecimalException
+from decimal import Decimal
 from itertools import combinations
 import json
 from pathlib import Path
@@ -158,14 +157,18 @@ def read_disclosures(directory, as_of):
     return selected, errors
 
 
-def disclosure_report(weights, as_of, directory=None, max_age_days=120):
+def load_disclosure_evidence(directory, as_of):
     funds, errors = read_disclosures(directory, as_of)
     classifications = json.loads(CATALOG.read_bytes())["sector_classification"]
     available = date.fromisoformat(classifications["published"]) <= as_of
-    report = analyze(weights, funds, as_of, max_age_days, classifications["sectors"] if available else None)
-    report["source_errors"] = errors
-    report["sector_source"] = classifications["source"] if available else None
-    return report
+    return funds, classifications["sectors"] if available else None, {
+        "source_errors": errors, "sector_source": classifications["source"] if available else None,
+    }
+
+
+def disclosure_report(weights, as_of, directory=None, max_age_days=120):
+    funds, sectors, provenance = load_disclosure_evidence(directory, as_of)
+    return analyze(weights, funds, as_of, max_age_days, sectors) | provenance
 
 
 def normalize_weights(positions):
@@ -192,14 +195,19 @@ def checkpoint_portfolio(path, config_path=None, *, now=None):
     positions = dict(values["positions_cny"])
     if values["cash_cny"]:
         positions[CASH] = values["cash_cny"]
-    values_by_currency = defaultdict(Decimal)
+    evidence.update(checkpoint_at=at.isoformat(), valuation_currency_weights=normalize_weights(
+        values_by_currency_cny(values)))
+    return normalize_weights(positions), at.astimezone(CN).date(), evidence
+
+
+def values_by_currency_cny(values):
+    by_currency = defaultdict(Decimal)
     for (_, currency), value in values["native_cash"].items():
         if value:
-            values_by_currency[currency] += value * values["fx_rates"][currency]
+            by_currency[currency] += value * values["fx_rates"][currency]
     for symbol, value in values["positions_cny"].items():
-        values_by_currency[currency_of(symbol)] += value
-    evidence.update(checkpoint_at=at.isoformat(), valuation_currency_weights=normalize_weights(values_by_currency))
-    return normalize_weights(positions), at.astimezone(CN).date(), evidence
+        by_currency[currency_of(symbol)] += value
+    return by_currency
 
 
 def main():
@@ -235,18 +243,14 @@ def main():
             drawdown = None
             drawdown_status = "HISTORY_NOT_PROVIDED"
             if args.performance_history:
-                from .performance import load_report
-                from .risk_policy import matched_drawdown
+                from .risk_policy import review_drawdown
                 from .strategy import DEFAULT_CONFIG, load_config
 
                 config = load_config(args.config or DEFAULT_CONFIG)
                 max_age = timedelta(seconds=config["engineering_assumptions"]["ledger_max_age_seconds"])
-                try:
-                    history = load_report(args.performance_history, max_age, datetime.now(timezone.utc))
-                    drawdown = matched_drawdown(history, evidence)
-                    drawdown_status = "VERIFIED" if drawdown is not None else "MATCHED_EXACT_TWR_REQUIRED"
-                except (OSError, ValueError, AttributeError, TypeError, KeyError, DecimalException, CsvError):
-                    drawdown_status = "HISTORY_UNAVAILABLE_OR_UNRECONCILED"
+                drawdown, drawdown_status = review_drawdown(
+                    args.performance_history, max_age, datetime.now(timezone.utc), evidence,
+                )
             policy = json.loads(args.risk_policy.read_bytes(), object_pairs_hook=unique_object)
             report["risk_policy"] = evaluate_policy(
                 report, policy, valuation_currency=evidence["valuation_currency_weights"] if evidence else None,

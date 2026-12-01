@@ -1,5 +1,6 @@
 """Portfolio allocation limits and conditional shock scenarios."""
-from decimal import Decimal
+from csv import Error as CsvError
+from decimal import Decimal, DecimalException
 
 from .accounts import CURRENCIES, amount
 
@@ -61,6 +62,19 @@ def matched_drawdown(performance, evidence):
     ):
         return None
     return exact_drawdown(performance)
+
+
+def review_drawdown(history, max_age, now, evidence):
+    if history is None:
+        return None, "HISTORY_NOT_PROVIDED"
+
+    from .performance import load_report
+
+    try:
+        drawdown = matched_drawdown(load_report(history, max_age, now), evidence)
+    except (OSError, ValueError, AttributeError, TypeError, KeyError, DecimalException, CsvError):
+        return None, "HISTORY_UNAVAILABLE_OR_UNRECONCILED"
+    return drawdown, "VERIFIED" if drawdown is not None else "MATCHED_EXACT_TWR_REQUIRED"
 
 
 def equity_scenario(case, issuers, sector_shocks, issuer_shocks, unidentified_equity, unexplained_assets):
@@ -125,7 +139,8 @@ def scenario_result(case, themes, report, valuation_currency, unidentified_equit
                            unidentified_equity, unexplained_assets)
 
 
-def evaluate_policy(report, policy, *, valuation_currency=None, account_leverage_evidence=False, drawdown=None):
+def evaluate_policy(report, policy, *, valuation_currency=None, account_leverage_evidence=False, drawdown=None,
+                    tactical_weight=None):
     if not isinstance(policy, dict) or type(policy.get("version")) is not int or policy["version"] != 1 or (
         set(policy) - {"version", "limits", "themes", "tactical_symbols", "scenarios"}
     ):
@@ -178,6 +193,8 @@ def evaluate_policy(report, policy, *, valuation_currency=None, account_leverage
                                      or any(not isinstance(symbol, str) or symbol not in positions for symbol in tactical)):
             raise ValueError("INVALID_TACTICAL_SYMBOLS")
         used = sum(positions[symbol] for symbol in set(tactical)) if tactical is not None else None
+        if tactical_weight is not None:
+            used = fraction(tactical_weight)
         checks.append(weight_check("max_tactical_weight", limits["max_tactical_weight"], used, used))
     if "require_no_account_leverage" in limits:
         if limits["require_no_account_leverage"] is not True:

@@ -203,6 +203,35 @@ python -m v1_2.exposure --disclosures .local/fund-filings --checkpoint .local/hi
 
 这份政策报告为本地研究与人工复核输入。当前监控的正式提醒与资金放行条件仍由原有审核处理。
 
+### 假设买入与人工决定
+
+买入前复核复用已对账估值点和本地风险政策。将候选标的的带时区行情及来源加入该估值快照的 `marks`，再确认并绑定快照指纹。使用确认台账的 `funding_account` 和 `pending_cny`。当前计算适用于人民币现金买入境内证券。示例中的成交价、费用、数量和风险参数均为假设。
+
+```json
+{"symbol":"159915","track":"strategic","units":"700","fill_price_cny":"5.01","fee_cny":"5"}
+```
+
+```sh
+umask 077
+python -m v1_2.decision preview .local/proposal.json --checkpoint .local/history/point.json --risk-policy .local/risk-policy.json --disclosures .local/fund-filings > .local/review.json
+```
+
+- 报告按估值快照的市价计算新增敞口，按输入的假设成交价和费用扣减现金，展示买入前后的同口径净值、证券权重、风险预算和压力情景。券商账户的可用现金与总组合现金比例各自审核。可用 `--performance-history` 加入与当前估值点绑定的历史回撤，两侧都沿用该历史数据。
+- `tactical` 会检查 S1 标的、交易单位及现有资金规则。可在候选中给出 `gap_exit_price_cny` 和 `gap_exit_fee_cny` 用于手工跳空情景计算，真实盘中信号仍须单独核验。战略配置使用组合预算，免用 S1 资金规则。
+- `BLOCKED` 表示模型触发资金或组合硬限额。`PENDING_VERIFICATION` 表示缺证据、缺政策或无法确认界限。`REVIEW_READY` 表示战略假设通过了本次已配置的检查，可以交由人工复核。工具不下单，正式监控审批保持原流程。
+
+决定单独保存。可选动作包括 `BUY`、`HOLD`、`REDUCE`、`SELL`、`WAIT`、`UNABLE_TO_JUDGE`。请填 `action`、`reason`、`thesis`、`valuation_condition`、`expected_return_basis`、`opportunity_cost_vs_voo_qqqm`、`next_review_date`，以及四组非空文字列表 `assumptions`、`counterevidence`、`kill_criteria`、`source_refs`。未完成的研究可以如实说明待验证。归档保留实际复核状态和原始内容指纹。
+
+```sh
+python -m v1_2.decision record .local/manual-decision.json --review .local/review.json
+# 将下一行的文件名替换成上一次 record 返回的 revision_file。
+previous_decision=".local/decisions/previous-revision.json"
+python -m v1_2.decision record .local/revised-decision.json --review .local/revised-review.json --previous "$previous_decision"
+python -m v1_2.decision verify "$previous_decision"
+```
+
+每次保存都追加一个归档版本，文件只对本机用户可读。校验可检查当前版本指向的祖先以及它们的 SHA-256，当前版本指纹可用于独立留存。归档保留在私有忽略目录。
+
 ```sh
 python -m playwright install chromium
 python -m pytest -q v1_1/tests v1_2/tests

@@ -94,12 +94,13 @@ def currency_of(symbol):
     return "HKD" if symbol[:5].isdigit() and symbol[5:] == ".HK" else "USD"
 
 
-def value_snapshot(path, view_path, view_hash, scope, funding_account, positions, start, end, confirmed_hash=None, *, historical_checkpoint=False):
+def value_snapshot(path, view_path, view_hash, scope, funding_account, positions, start, end, confirmed_hash=None, *, historical_checkpoint=False, proposed_symbol=None):
     """Derive long-only CNY totals from timestamped, identified account evidence."""
     try:
+        require_funding_account = not historical_checkpoint or proposed_symbol is not None
         if not isinstance(scope, dict) or not scope or any(
             not key or kind not in {"broker", "bank"} for key, kind in scope.items()
-        ) or (not historical_checkpoint and scope.get(funding_account) != "broker"):
+        ) or (require_funding_account and scope.get(funding_account) != "broker"):
             raise AccountEvidenceError("ACCOUNT_SCOPE_UNCONFIRMED")
         raw = Path(path).read_bytes()
         fingerprint = sha256(raw).hexdigest()
@@ -139,7 +140,7 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
                 if units:
                     reported_positions[account, position_code(symbol)] = units
 
-        if usable_cny is None and not historical_checkpoint:
+        if usable_cny is None and require_funding_account:
             raise AccountEvidenceError("FUNDING_ACCOUNT_CNY_CASH_MISSING")
         booked = trade_positions(view_path, view_hash, scope, account_times)
         if any(abs(booked.get(key, 0) - reported_positions.get(key, 0)) > EPSILON
@@ -154,19 +155,20 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
             raise AccountEvidenceError("ACCOUNT_AGGREGATE_POSITIONS_MISMATCH")
 
         quotes = {}
+        valued_symbols = set(totals_by_symbol)
+        if proposed_symbol:
+            valued_symbols.add(proposed_symbol)
         securities_by_currency = defaultdict(Decimal)
-        for (_, symbol), units in reported_positions.items():
-            if symbol not in quotes:
-                mark = snap["marks"].get(symbol)
-                if mark is None:
-                    raise AccountEvidenceError("ACCOUNT_MARK_MISSING")
-                evidence_time(mark, start, end)
-                price, currency = amount(mark["price"]), currency_of(symbol)
-                if price <= 0 or mark["currency"] != currency:
-                    raise ValueError("invalid security mark")
-                quotes[symbol] = price, currency
-            price, currency = quotes[symbol]
-            securities_by_currency[currency] += price * units
+        for symbol in sorted(valued_symbols):
+            mark = snap["marks"].get(symbol)
+            if mark is None:
+                raise AccountEvidenceError("ACCOUNT_MARK_MISSING")
+            evidence_time(mark, start, end)
+            price, currency = amount(mark["price"]), currency_of(symbol)
+            if price <= 0 or mark["currency"] != currency:
+                raise ValueError("invalid security mark")
+            quotes[symbol] = price, currency
+            securities_by_currency[currency] += price * totals_by_symbol.get(symbol, 0)
 
         rates = {"CNY": Decimal(1)}
         currencies = {currency for currency in cash_by_currency.keys() | securities_by_currency.keys()
@@ -197,6 +199,8 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
                 positions_cny={symbol: units * quotes[symbol][0] * rates[quotes[symbol][1]]
                                for symbol, units in totals_by_symbol.items()},
             )
+        if proposed_symbol:
+            values["proposed_mark_cny"] = quotes[proposed_symbol][0]
         return {"status": "RECONCILED", "snapshot_sha256": fingerprint, "account_count": len(scope)}, values
     except AccountEvidenceError as exc:
         return {"status": "UNRECONCILED", "reason": str(exc)}, None
@@ -211,10 +215,11 @@ def timestamp(value):
     return instant.astimezone(timezone.utc)
 
 
-def read_checkpoint(entry, root, max_age, now):
+def read_checkpoint(entry, root, max_age, now, *, proposed_symbol=None):
     """Revalue an archived, manually confirmed account checkpoint."""
     at = timestamp(entry["at"])
-    ledger = json.loads((root / entry["ledger"]).read_bytes(), object_pairs_hook=unique_object)
+    ledger_raw = (root / entry["ledger"]).read_bytes()
+    ledger = json.loads(ledger_raw, object_pairs_hook=unique_object)
     if ledger["confirmed"] is not True or not at <= timestamp(ledger["confirmed_at"]) <= now:
         raise AccountEvidenceError("CHECKPOINT_LEDGER_CONFIRMATION_REQUIRED")
     if ledger["currency"] != "CNY" or ledger["global_book_complete"] is not True or ledger["leverage"] is not False:
@@ -229,12 +234,16 @@ def read_checkpoint(entry, root, max_age, now):
         raise AccountEvidenceError("CHECKPOINT_ACCOUNT_SNAPSHOT_UNCONFIRMED")
     status, values = value_snapshot(
         root / entry["accounts_snapshot"], view, review["holdings_sha256"], scope,
-        None, ledger["positions"], at - max_age, at, fingerprint,
-        historical_checkpoint=True,
+        ledger.get("funding_account") if proposed_symbol else None,
+        ledger["positions"], at - max_age, at, fingerprint,
+        historical_checkpoint=True, proposed_symbol=proposed_symbol,
     )
     if values is None:
         raise AccountEvidenceError(status["reason"])
     evidence = {"holdings_sha256": review["holdings_sha256"], "accounts_sha256": fingerprint}
+    if proposed_symbol:
+        values["confirmed_ledger"] = ledger
+        evidence["ledger_sha256"] = sha256(ledger_raw).hexdigest()
     return at, scope, values, evidence
 
 

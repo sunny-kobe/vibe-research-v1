@@ -159,10 +159,11 @@ def same_slot_volume(current, prior):
             "ratios": [bar.volume / old.volume for old, bar in zip(matched, last_four)]}
 
 
-def funding(path, symbol, cfg, now, planned_cost, gap_loss, holdings_view=None, accounts_snapshot=None):
+def funding(path, symbol, cfg, now, planned_cost, gap_loss, holdings_view=None, accounts_snapshot=None,
+            *, ledger_data=None):
     """Only an explicitly confirmed local CNY ledger can clear funding."""
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        data = json.loads(Path(path).read_text(encoding="utf-8")) if ledger_data is None else ledger_data
         confirmed_at = datetime.fromisoformat(data["confirmed_at"])
         elapsed = (now - confirmed_at).total_seconds()
         if data["confirmed"] is not True or data["currency"] != "CNY" or not (

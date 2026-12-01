@@ -1,0 +1,254 @@
+"""Review a hypothetical CNY purchase and record a human decision locally."""
+import argparse
+from datetime import date, datetime, timedelta, timezone
+from hashlib import sha256
+import json
+from pathlib import Path
+import os
+import re
+from tempfile import NamedTemporaryFile
+from uuid import uuid4
+
+from .accounts import AccountEvidenceError, amount, read_checkpoint, unique_object
+from .calendar import CN
+from .exposure import CASH, analyze, load_disclosure_evidence, normalize_weights, values_by_currency_cny
+from .portfolio import position_code
+from .risk_policy import evaluate_policy, review_drawdown
+from .state import encode
+from .strategy import DEFAULT_CONFIG, funding, load_config
+
+ROOT = Path(__file__).resolve().parents[1]
+ACTIONS = {"BUY", "HOLD", "REDUCE", "SELL", "WAIT", "UNABLE_TO_JUDGE"}
+
+
+def proposal_fields(proposal):
+    symbol = position_code(proposal["symbol"])
+    track = proposal["track"]
+    if not symbol.isdecimal() or track not in {"strategic", "tactical"}:
+        raise ValueError("CNY_SYMBOL_AND_STRATEGIC_OR_TACTICAL_REQUIRED")
+    units, fill, fee = (amount(proposal[key]) for key in ("units", "fill_price_cny", "fee_cny"))
+    if units <= 0 or units != units.to_integral_value() or fill <= 0 or fee < 0:
+        raise ValueError("INVALID_PROPOSED_QUANTITY_PRICE_OR_FEE")
+    return symbol, track, units, fill, fee
+
+
+def build_review(checkpoint, policy_path, proposal, *, disclosures=None, config_path=DEFAULT_CONFIG, history=None, now=None):
+    now = now or datetime.now(timezone.utc)
+    symbol, track, units, fill, fee = proposal_fields(proposal)
+    cfg = load_config(config_path)
+    window = timedelta(seconds=cfg["engineering_assumptions"]["ledger_max_age_seconds"])
+    root = checkpoint.parent
+    entry = json.loads(checkpoint.read_bytes(), object_pairs_hook=unique_object)
+    at, _, values, evidence = read_checkpoint(entry, root, window, now, proposed_symbol=symbol)
+    ledger = values["confirmed_ledger"]
+    pending = amount(ledger["pending_cny"])
+    if pending < 0:
+        raise ValueError("PENDING_CASH_MUST_BE_NONNEGATIVE")
+    policy_raw = policy_path.read_bytes()
+    policy = json.loads(policy_raw, object_pairs_hook=unique_object)
+    day = at.astimezone(CN).date()
+
+    debit = units * fill + fee
+    mark = values["proposed_mark_cny"]
+    position_delta = units * mark
+    available = values["available_cny"]
+    remaining = available - pending - debit
+    stale = now - at > window
+    cash_status = "UNKNOWN" if stale else "BREACH" if remaining < 0 else "PASS"
+
+    positions = dict(values["positions_cny"])
+    positions[CASH] = values["cash_cny"]
+    currencies = values_by_currency_cny(values)
+    evidence["checkpoint_at"] = at.isoformat()
+    drawdown, drawdown_evidence = review_drawdown(history, window, now, evidence)
+    funds, sectors, disclosure_evidence = load_disclosure_evidence(disclosures, day)
+    weights = normalize_weights({key: value for key, value in positions.items() if value})
+    before_exposure = analyze(weights, funds, day, 120, sectors)
+    before = evaluate_policy(
+        before_exposure, policy, valuation_currency=normalize_weights(currencies),
+        account_leverage_evidence=True, drawdown=drawdown,
+    )
+    after = after_exposure = None
+    projected_nav = values["nav_cny"] + position_delta - debit
+    if positions[CASH] >= debit and projected_nav > 0:
+        tactical_symbols = policy.get("tactical_symbols")
+        tactical_weight = None
+        if tactical_symbols is not None and "max_tactical_weight" in policy.get("limits", {}):
+            tactical_value = sum(positions.get(key, 0) for key in set(tactical_symbols))
+            if track == "tactical":
+                tactical_value += position_delta
+            tactical_weight = tactical_value / projected_nav
+        positions[CASH] -= debit
+        positions[symbol] = positions.get(symbol, 0) + position_delta
+        currencies["CNY"] = currencies.get("CNY", 0) + position_delta - debit
+        offsets = {key: value for key, value in positions.items() if value}
+        after_exposure = analyze(normalize_weights(offsets), funds, day, 120, sectors)
+        after = evaluate_policy(
+            after_exposure, policy,
+            valuation_currency=normalize_weights({key: value for key, value in currencies.items() if value}),
+            account_leverage_evidence=True, drawdown=drawdown, tactical_weight=tactical_weight,
+        )
+
+    tactical = None
+    if track == "tactical":
+        params = cfg["engineering_assumptions"]
+        if symbol not in cfg["universe"] or cfg["universe"][symbol].get("role") == "watch" or units % params["minimum_lot"]:
+            raise ValueError("INVALID_S1_SYMBOL_OR_LOT")
+        tactical = {"funding": {"status": "PENDING_VERIFICATION", "reasons": ["GAP_ASSUMPTION_REQUIRED"]},
+                    "technical_signal": "NOT_EVALUATED"}
+        if "gap_exit_price_cny" in proposal:
+            exit_price = amount(proposal["gap_exit_price_cny"])
+            exit_fee = amount(proposal.get("gap_exit_fee_cny", 0))
+            if not 0 <= exit_price <= fill or exit_fee < 0:
+                raise ValueError("INVALID_GAP_EXIT_ASSUMPTION")
+            gap_loss = debit - units * exit_price + exit_fee
+            tactical["gap_loss_cny"] = gap_loss
+            tactical["funding"] = funding(
+                root / entry["ledger"], symbol, cfg, now, float(debit), float(gap_loss),
+                root / entry["holdings_view"], root / entry["accounts_snapshot"], ledger_data=ledger,
+            )
+
+    status = "PENDING_VERIFICATION"
+    if cash_status == "BREACH" or after is None or after["status"] == "BREACH" or (
+            tactical and tactical["funding"]["status"] == "REJECTED"):
+        status = "BLOCKED"
+    elif cash_status == "PASS" and after["status"] == "PASS" and tactical is None:
+        status = "REVIEW_READY"
+    return {"version": 1, "execution": "HYPOTHETICAL", "status": status, "symbol": symbol, "track": track,
+            "generated_at": now.isoformat(), "evidence": evidence | {
+                "risk_policy_sha256": sha256(policy_raw).hexdigest(),
+                "strategy_config_sha256": sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest(),
+            },
+            "proposal": {"units": units, "fill_price_cny": fill, "fee_cny": fee, "marked_price_cny": mark},
+            "cash": {"status": cash_status, "available_cny": available, "pending_cny": pending,
+                     "trade_debit_cny": debit, "after_pending_and_trade_cny": remaining},
+            "projection": {"starting_nav_cny": values["nav_cny"], "projected_nav_cny": projected_nav if after else None,
+                           "position_after_cny": positions.get(symbol, 0) if after else None,
+                           "position_after_weight": positions[symbol] / projected_nav if after else None},
+            "policy": {"before": before, "after": after, "drawdown_scope": "HISTORICAL_ONLY",
+                       "drawdown_evidence": drawdown_evidence},
+            "exposure": {"before": before_exposure, "after": after_exposure, "evidence": disclosure_evidence},
+            "tactical": tactical}
+
+
+def record_decision(review_path, note, archive, *, previous=None, now=None):
+    now = now or datetime.now(timezone.utc)
+    raw = review_path.read_bytes()
+    review = json.loads(raw, object_pairs_hook=unique_object)
+    if review.get("execution") != "HYPOTHETICAL" or review.get("status") not in {
+        "REVIEW_READY", "BLOCKED", "PENDING_VERIFICATION"
+    } or type(review.get("version")) is not int or review["version"] != 1:
+        raise ValueError("VALID_BUY_REVIEW_REQUIRED")
+    symbol, track = review["symbol"], review["track"]
+    position_code(symbol)
+    if track not in {"strategic", "tactical"}:
+        raise ValueError("REVIEW_TRACK_INVALID")
+    textual = ("reason", "thesis", "valuation_condition", "expected_return_basis", "opportunity_cost_vs_voo_qqqm")
+    lists = ("assumptions", "counterevidence", "kill_criteria", "source_refs")
+    if note["action"] not in ACTIONS or not all(isinstance(note.get(key), str) and note[key].strip() for key in textual):
+        raise ValueError("HUMAN_DECISION_FIELDS_REQUIRED")
+    if not all(isinstance(note.get(key), list) and note[key] and
+               all(isinstance(entry, str) and entry.strip() for entry in note[key]) for key in lists):
+        raise ValueError("DECISION_ASSUMPTIONS_AND_EVIDENCE_REQUIRED")
+    if date.fromisoformat(note["next_review_date"]) < now.astimezone(CN).date():
+        raise ValueError("NEXT_REVIEW_DATE_IS_PAST")
+
+    archive.mkdir(parents=True, exist_ok=True, mode=0o700)
+    decision_id, revision, parent = uuid4().hex, 1, None
+    if previous:
+        previous_raw = previous.read_bytes()
+        old = json.loads(previous_raw, object_pairs_hook=unique_object)
+        decision_id, old_revision = old["decision_id"], old["revision"]
+        if old.get("version") != 1 or not re.fullmatch("[0-9a-f]{32}", decision_id) or (
+                type(old_revision) is not int or old_revision < 1):
+            raise ValueError("PREVIOUS_REVISION_INVALID")
+        prior_path = archive / f"{decision_id}-{old_revision:06d}.json"
+        if prior_path.resolve() != previous.resolve() or (old["symbol"], old["track"]) != (symbol, track):
+            raise ValueError("PREVIOUS_REVISION_SCOPE_MISMATCH")
+        revision = old_revision + 1
+        parent = verify_revisions(previous)["latest_sha256"]
+        if parent != sha256(previous_raw).hexdigest():
+            raise ValueError("PREVIOUS_REVISION_CHANGED")
+
+    location = archive / f"{decision_id}-{revision:06d}.json"
+    record = {"version": 1, "decision_id": decision_id, "revision": revision, "previous_sha256": parent,
+              "symbol": symbol, "track": track, "recorded_at": now.isoformat(), "review_sha256": sha256(raw).hexdigest(),
+              "decision": note, "review": review}
+    with NamedTemporaryFile(dir=archive, prefix=".decision-", delete=False) as file:
+        pending = Path(file.name)
+        try:
+            file.write((encode(record) + "\n").encode())
+            file.close()
+            os.link(pending, location)
+        finally:
+            pending.unlink(missing_ok=True)
+    return location
+
+
+def verify_revisions(latest):
+    raw = latest.read_bytes()
+    record = json.loads(raw, object_pairs_hook=unique_object)
+    uid, revision = record["decision_id"], record["revision"]
+    if not re.fullmatch("[0-9a-f]{32}", uid) or type(revision) is not int or revision < 1:
+        raise ValueError("INVALID_DECISION_ARCHIVE")
+    scope = record["symbol"], record["track"]
+    latest_digest = sha256(raw).hexdigest()
+    previous_digest = None
+    for number in range(revision, 0, -1):
+        path = latest.parent / f"{uid}-{number:06d}.json"
+        content = raw if number == revision else path.read_bytes()
+        if number == revision and path.resolve() != latest.resolve():
+            raise ValueError("INVALID_DECISION_ARCHIVE_PATH")
+        if number < revision and sha256(content).hexdigest() != previous_digest:
+            raise ValueError("DECISION_REVISION_HASH_MISMATCH")
+        current = json.loads(content, object_pairs_hook=unique_object)
+        if (current["version"] != 1 or current["decision_id"] != uid or current["revision"] != number
+                or (current["symbol"], current["track"]) != scope):
+            raise ValueError("DECISION_REVISION_SCOPE_MISMATCH")
+        previous_digest = current["previous_sha256"]
+    if previous_digest is not None:
+        raise ValueError("DECISION_FIRST_REVISION_HAS_PARENT")
+    return {"status": "VERIFIED", "decision_id": uid, "revisions": revision, "latest_sha256": latest_digest}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    preview = commands.add_parser("preview")
+    preview.add_argument("proposal", type=Path)
+    preview.add_argument("--checkpoint", type=Path, required=True)
+    preview.add_argument("--risk-policy", type=Path, required=True)
+    preview.add_argument("--disclosures", type=Path)
+    preview.add_argument("--performance-history", type=Path)
+    preview.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+
+    save = commands.add_parser("record")
+    save.add_argument("decision", type=Path)
+    save.add_argument("--review", type=Path, required=True)
+    save.add_argument("--archive", type=Path, default=ROOT / ".local" / "decisions")
+    save.add_argument("--previous", type=Path)
+
+    verify = commands.add_parser("verify")
+    verify.add_argument("latest", type=Path)
+    args = parser.parse_args()
+    try:
+        if args.command == "preview":
+            proposal = json.loads(args.proposal.read_bytes(), object_pairs_hook=unique_object)
+            print(encode(build_review(args.checkpoint, args.risk_policy, proposal, disclosures=args.disclosures,
+                                      config_path=args.config, history=args.performance_history)))
+        elif args.command == "record":
+            note = json.loads(args.decision.read_bytes(), object_pairs_hook=unique_object)
+            record = record_decision(args.review, note, args.archive, previous=args.previous)
+            print(encode({"status": "RECORDED", "revision_file": str(record)}))
+        else:
+            print(encode(verify_revisions(args.latest)))
+    except AccountEvidenceError as exc:
+        parser.exit(1, f"account evidence unavailable: {exc}\n")
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+        reason = str(exc)
+        public_reason = reason if re.fullmatch(r"[A-Z][A-Z0-9_]{2,80}", reason) else type(exc).__name__
+        parser.exit(1, f"decision workflow failed: {public_reason}\n")
+
+
+if __name__ == "__main__":
+    main()
