@@ -81,6 +81,18 @@ def test_prefunded_deploys_cash_on_six_preplanned_batches():
                                     {"date": days[-1].date().isoformat(), "amount": 600}]
 
 
+def test_backtest_reports_daily_capital_exposure_from_same_ledger():
+    days = pd.date_range("2026-01-02", periods=101, freq="B")
+    frame = ledger_frame(days, [10] * len(days))
+    result = simulate_cash_flow_model(frame, "prefunded", 600, market="US")
+    exposures = [row["capital_exposure"] for row in result["equity"]]
+    assert exposures[0] == pytest.approx(1 / 6)
+    assert exposures[20] == pytest.approx(2 / 6)
+    assert exposures[-1] == pytest.approx(1)
+    assert result["max_capital_exposure"] == pytest.approx(1)
+    assert result["average_capital_exposure"] == pytest.approx(sum(exposures) / len(exposures))
+
+
 def test_snapshot_association_and_wrong_date():
     common = {"symbol": "sz159915", "market": "CN", "source": "tencent", "period": "2026-12-01", "raw_ref": "fresh"}
     fields = {"price": 2.4, "amount": 23000, "change_pct": 1.01, "quote_time": "20261201100201"}

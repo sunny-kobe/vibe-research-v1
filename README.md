@@ -67,6 +67,8 @@ VIBE_EXECUTION_REFERENCES=.local/execution-references python -m v1_1.etf_backtes
 
 回测只会应用同标的、同交易日且报价、涨跌停范围一致的档案。收盘观察还须与原始日 K 收盘价一致。指标报告保留已核对参考价的覆盖行数。缺档案的日期继续阻止 A 股撮合，除权除息现金账另行核验。盘中的当日日线未完成时，归档的参考价不会把它变成已收盘日线。
 
+每个回测日同时记录证券市值、组合总值和 `capital_exposure`。报告汇总 `max_capital_exposure` 与观察日平均暴露，均来自同一现金流账本。预存资金模型的闲置现金会降低早期暴露比例，不能被投入金额替代。
+
 ### 回测的现金分红
 
 人民币境内 ETF 回测可读取发行人公告整理的现金分派。将相同标的的证据文件命名为 `证券代码.json`，设置 `VIBE_CASH_DISTRIBUTIONS` 指向该本地目录。含登记、除息、发放、每份现金额和公告来源的官方样例见 [560610 分红证据格式](v1_2/examples/560610-cash-distributions.json)。

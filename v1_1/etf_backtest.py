@@ -285,6 +285,7 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
     distributions_ledger = DistributionLedger(distributions, set(rows.index.date))
     cash = shares = fees = cash_yield = units = 0.0
     equity, trades, blocked = [], [], []
+    exposure_observations = []
     pending = 0.0
     holding_target = None
     last_day = None
@@ -356,12 +357,17 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
                     trades.append({"date": day.isoformat(), "side": side, "quantity": quantity,
                                    "price": opened, "fee": fee, "cash_after": cash})
         cash += distributions_ledger.close(day, shares)
-        value = cash + shares * closed + distributions_ledger.receivable
+        gross_exposure = shares * closed
+        value = cash + gross_exposure + distributions_ledger.receivable
+        capital_exposure = gross_exposure / value if value > 0 else None
+        if capital_exposure is not None:
+            exposure_observations.append(capital_exposure)
         nav = value / units
         high_water = max(high_water, nav)
         drawdown = min(drawdown, nav / high_water - 1)
         equity.append({"date": day.isoformat(), "cash": cash, "shares": shares, "close": closed,
                        "value": value, "unit_nav": nav, "contribution": contribution,
+                       "gross_exposure": gross_exposure, "capital_exposure": capital_exposure,
                        "dividend_receivable": distributions_ledger.receivable})
         last_day = day
     final_value = equity[-1]["value"]
@@ -371,6 +377,9 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
             "final_value": final_value, "invested": invested, "fees": fees, "idle_cash_return": cash_yield,
             "xirr": calculate_xirr(flows) if last_day > schedule[0][0] else None,
             "total_return": final_value / invested - 1, "max_drawdown": drawdown,
+            "max_capital_exposure": max(exposure_observations, default=None),
+            "average_capital_exposure": (sum(exposure_observations) / len(exposure_observations)
+                                         if exposure_observations else None),
             "trades": trades, "equity": equity, "blocked": blocked,
             "status": "PARTIAL" if blocked else "PASS", "distribution_cash_cny": distributions_ledger.paid,
             "distribution_payments": distributions_ledger.payments}
@@ -490,7 +499,8 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
                                    "declared_events": len(distributions)}
     ledger = simulate_cash_flow_model(df, models[strategy_key], cash, market=market, symbol=symbol, start=start,
                                       distributions=distributions)
-    names = ("total_return", "xirr", "max_drawdown", "fees", "final_value")
+    names = ("total_return", "xirr", "max_drawdown", "fees", "final_value",
+             "max_capital_exposure", "average_capital_exposure")
     metrics = {name: ledger[name] for name in names} if all(name in ledger for name in names) else None
     if market == "CN" and ledger.get("trades") == [] and ledger.get("blocked"):
         metrics = None
