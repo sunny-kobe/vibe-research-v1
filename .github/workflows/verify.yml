@@ -10,14 +10,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - run: |
+          git clone --filter=blob:none https://github.com/simonlin1212/Vibe-Research.git Vibe-Research
+          git -C Vibe-Research checkout bc2923981ea675d8310e59f2f0f07f1973fac7e9
       - uses: actions/setup-node@v4
         with:
           node-version: '22.18'
           cache: npm
           cache-dependency-path: Vibe-Research/orchestrator/package-lock.json
       - run: |
-          git clone --filter=blob:none https://github.com/simonlin1212/Vibe-Research.git Vibe-Research
-          git -C Vibe-Research checkout bc2923981ea675d8310e59f2f0f07f1973fac7e9
           npm ci --prefix Vibe-Research/orchestrator
       - run: |
           python -m pip install -r requirements-v1.2.lock
