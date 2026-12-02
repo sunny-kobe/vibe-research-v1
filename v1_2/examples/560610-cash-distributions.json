@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "symbol": "560610",
+  "currency": "CNY",
+  "events": [
+    {
+      "published_date": "2026-04-13",
+      "record_date": "2026-04-15",
+      "ex_date": "2026-04-16",
+      "pay_date": "2026-04-21",
+      "cash_per_share": 0.002,
+      "source": "https://www.sse.com.cn/disclosure/fund/announcement/c/new/2026-04-13/560610_20260413_8L8I.pdf"
+    }
+  ]
+}

@@ -62,6 +62,10 @@ def tencent_quotes(symbols, capture=None):
     raw = read("https://qt.gtimg.cn/q=" + ",".join(symbols)).decode("gb18030")
     if capture:
         capture(raw)
+    return parse_tencent_quotes(raw, symbols), raw
+
+
+def parse_tencent_quotes(raw, symbols):
     quotes = {}
     for key, line in QUOTE_LINE.findall(raw):
         if key not in symbols:
@@ -78,7 +82,7 @@ def tencent_quotes(symbols, capture=None):
                                 fields[7] * 100, *fields[8:])
         except (IndexError, ValueError) as exc:
             quotes[key] = f"PARSE_{type(exc).__name__}"
-    return quotes, raw
+    return quotes
 
 
 def eastmoney_quote(symbol, capture=None):

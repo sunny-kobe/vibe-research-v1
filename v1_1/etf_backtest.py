@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import hashlib
 import math
+import os
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
@@ -19,6 +20,8 @@ from .data_quality import fetch_endpoint, read_raw_rows
 from .runtime import PRODUCT_ROOT, ROOT
 from v1_2.calendar import CN, completed_daily
 from v1_2.market import quote_quality, tencent_quotes
+from v1_2.cash_distributions import DistributionLedger, parse_distributions
+from v1_2.reference_prices import validate_reference
 from v1_2.strategy import round_tick
 
 
@@ -65,6 +68,7 @@ class MemoryLoader:
         data_hash = ""
         execution_status = "NOT_VERIFIED" if code.endswith((".SH", ".SZ")) else "PASS"
         corporate_actions_status = "NOT_VERIFIED"
+        reference_evidence = None
         if code.startswith("INDEX:"):
             raw = code.split(":", 1)[1]
             qfq_result = fetch_endpoint("tx_kline", raw, {"period": "day", "adjust": "qfq", "count": 640, **self.daily_range}, self.out_dir / "benchmark" / "qfq")
@@ -138,6 +142,17 @@ class MemoryLoader:
                     pass
                 if not completed_daily(latest_day, now, bool(df.iloc[-1]["reference_verified"])):
                     df = df.iloc[:-1]
+            used = []
+            archive = os.getenv("VIBE_EXECUTION_REFERENCES")
+            if archive and code.endswith((".SH", ".SZ")):
+                df, used = apply_observed_references(df, code, Path(archive))
+                raw_refs.extend(used)
+            if code.endswith((".SH", ".SZ")):
+                verified_rows = int(df["reference_verified"].sum())
+                reference_evidence = {"verified_rows": verified_rows, "raw_daily_rows": len(df),
+                                      "replayed_observed_rows": len(used)}
+                if verified_rows:
+                    execution_status = "PASS" if verified_rows == len(df) else "PARTIAL"
             data_hash = _hash_frame(df)
         else:
             df = pd.DataFrame(rows)
@@ -175,6 +190,7 @@ class MemoryLoader:
             "raw_refs": raw_refs,
             "execution_price_status": execution_status,
             "corporate_actions_status": corporate_actions_status,
+            "reference_evidence": reference_evidence,
         }
         return df.copy()
 
@@ -248,7 +264,7 @@ def trading_rules(market, instrument_type, symbol=None):
 
 
 def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
-                             instrument_type="etf", symbol=None, start=None):
+                             instrument_type="etf", symbol=None, start=None, distributions=()):
     full = df.sort_index()
     if full.empty or full.index.has_duplicates or not math.isfinite(cash_rate) or cash_rate <= -1:
         raise ValueError("invalid price series or cash rate")
@@ -263,6 +279,10 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
     rules = trading_rules(market, instrument_type, symbol)
     if model == "ma200" and pd.isna(trend.loc[rows.index[0]]):
         return {"model": model, "status": "NOT_VERIFIED", "reason": "MA200_WARMUP_MISSING"}
+    distributions = tuple(distributions)
+    if distributions and (market != "CN" or instrument_type != "etf"):
+        raise ValueError("CASH_DISTRIBUTIONS_REQUIRE_CN_ETF")
+    distributions_ledger = DistributionLedger(distributions, set(rows.index.date))
     cash = shares = fees = cash_yield = units = 0.0
     equity, trades, blocked = [], [], []
     pending = 0.0
@@ -278,6 +298,7 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
             interest = cash * ((1 + cash_rate) ** ((day - last_day).days / 365) - 1)
             cash += interest
             cash_yield += interest
+        distributions_ledger.open(day)
         contribution = contributions.get(day, 0.0)
         if contribution:
             units += contribution / nav
@@ -334,12 +355,14 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
                     fees += fee
                     trades.append({"date": day.isoformat(), "side": side, "quantity": quantity,
                                    "price": opened, "fee": fee, "cash_after": cash})
-        value = cash + shares * closed
+        cash += distributions_ledger.close(day, shares)
+        value = cash + shares * closed + distributions_ledger.receivable
         nav = value / units
         high_water = max(high_water, nav)
         drawdown = min(drawdown, nav / high_water - 1)
         equity.append({"date": day.isoformat(), "cash": cash, "shares": shares, "close": closed,
-                       "value": value, "unit_nav": nav, "contribution": contribution})
+                       "value": value, "unit_nav": nav, "contribution": contribution,
+                       "dividend_receivable": distributions_ledger.receivable})
         last_day = day
     final_value = equity[-1]["value"]
     flows = schedule + [(last_day, final_value)]
@@ -349,7 +372,8 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
             "xirr": calculate_xirr(flows) if last_day > schedule[0][0] else None,
             "total_return": final_value / invested - 1, "max_drawdown": drawdown,
             "trades": trades, "equity": equity, "blocked": blocked,
-            "status": "PARTIAL" if blocked else "PASS"}
+            "status": "PARTIAL" if blocked else "PASS", "distribution_cash_cny": distributions_ledger.paid,
+            "distribution_payments": distributions_ledger.payments}
 
 
 def build_a_share_frame(qfq_rows: list[dict[str, Any]], raw_rows: list[dict[str, Any]]) -> pd.DataFrame:
@@ -384,6 +408,45 @@ def build_a_share_frame(qfq_rows: list[dict[str, Any]], raw_rows: list[dict[str,
     return result
 
 
+def apply_observed_references(frame, code, archive):
+    if not archive.is_dir():
+        raise ValueError("REFERENCE_ARCHIVE_UNAVAILABLE")
+    symbol = MemoryLoader._cn_symbol(code)
+    dates = {stamp.date().isoformat(): stamp for stamp in frame.index}
+    result = frame.copy()
+    used = []
+    for path in sorted(archive.glob(f"{symbol}-*.json")):
+        day = path.stem.removeprefix(f"{symbol}-")
+        if day not in dates:
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("INVALID_REFERENCE_ARCHIVE_PATH")
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if record["symbol"] != symbol or record["session_date"] != day:
+            raise ValueError("REFERENCE_ARCHIVE_SCOPE_MISMATCH")
+        reference = validate_reference(record)
+        at = dates[day]
+        daily = result.loc[at]
+        for quote in reference["observations"]:
+            price = quote["price"]
+            if not float(daily["low"]) <= price <= float(daily["high"]):
+                raise ValueError("REFERENCE_QUOTE_OUTSIDE_DAILY_RANGE")
+            if quote["mode"] == "close" and abs(float(daily["close"]) - price) >= 0.0005:
+                raise ValueError("REFERENCE_QUOTE_DIFFERS_FROM_DAILY_CLOSE")
+        verified = daily.get("reference_verified", False)
+        if pd.notna(verified) and verified:
+            prior = {"raw_pre_close": "reference_price", "limit_up": "limit_up", "limit_down": "limit_down"}
+            if any(pd.notna(daily.get(column)) and float(daily[column]) != reference[key]
+                   for column, key in prior.items()):
+                raise ValueError("REFERENCE_CONFLICTS_WITH_VERIFIED_BAR")
+        result.loc[at, ["pre_close", "raw_pre_close", "reference_verified", "limit_up", "limit_down"]] = [
+            reference["reference_price"], reference["reference_price"], True, reference["limit_up"],
+            reference["limit_down"],
+        ]
+        used.append(str(path))
+    return result, used
+
+
 def _hash_frame(frame: pd.DataFrame) -> str:
     return hashlib.sha256(frame.to_csv().encode()).hexdigest()
 
@@ -411,7 +474,22 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
     df = loader.fetch([code], history_start, end).get(code)
     if df is None or df.loc[start:end].empty:
         return base | {"status": "FAIL", "reason": loader.failures.get(code) or "回测区间无日线"}
-    ledger = simulate_cash_flow_model(df, models[strategy_key], cash, market=market, symbol=symbol, start=start)
+    distributions, distribution_source = [], None
+    declared_actions = os.getenv("VIBE_CASH_DISTRIBUTIONS")
+    if market == "CN" and declared_actions:
+        directory = Path(declared_actions)
+        if not directory.is_dir():
+            raise ValueError("CASH_DISTRIBUTION_ARCHIVE_UNAVAILABLE")
+        path = directory / f"{symbol}.json"
+        if path.exists():
+            if not path.is_file() or path.is_symlink():
+                raise ValueError("CASH_DISTRIBUTION_ARCHIVE_PATH_INVALID")
+            raw_actions = path.read_bytes()
+            distributions = parse_distributions(raw_actions, symbol)
+            distribution_source = {"path": str(path), "sha256": hashlib.sha256(raw_actions).hexdigest(),
+                                   "declared_events": len(distributions)}
+    ledger = simulate_cash_flow_model(df, models[strategy_key], cash, market=market, symbol=symbol, start=start,
+                                      distributions=distributions)
     names = ("total_return", "xirr", "max_drawdown", "fees", "final_value")
     metrics = {name: ledger[name] for name in names} if all(name in ledger for name in names) else None
     if market == "CN" and ledger.get("trades") == [] and ledger.get("blocked"):
@@ -423,8 +501,9 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
         "metrics": metrics, "ledger": ledger, "provenance": asdict(loader.provenance[code]), "metadata": metadata,
         "run_card": {"engine_version": "V1.2-ledger-1", "code_commit": _git_commit(), "data_hash": metadata["data_hash"],
                      "start": start, "end": end, "amount": cash, "model": models[strategy_key],
-                     "costs": asdict(trading_rules(market, "etf", symbol))},
-        "limitations": ["价格口径，分红、拆合股及再投资未记账", "佣金为示例费率",
+                     "costs": asdict(trading_rules(market, "etf", symbol)),
+                     "cash_distributions": distribution_source},
+        "limitations": ["现金分红仅计入已提供的 CNY ETF 公告，拆合股、税费及分红再投资未覆盖", "佣金为示例费率",
                         "无队列和成交量冲击模型", "每月定投金额按每月计，其余模型为总资金"],
     }
     (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2, default=str) + "\n",
