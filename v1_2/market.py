@@ -172,12 +172,12 @@ def eastmoney_bars(symbol, start, end, period=5, capture=None):
     return rows, raw
 
 
-def tencent_bars(symbol, period=5, capture=None):
+def tencent_bars(symbol, period=5, capture=None, *, daily_count=8):
     if period == 5:
         url = f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={symbol},m5,,240"
         key, fmt = "m5", "%Y%m%d%H%M"
     else:
-        url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,,,8,"
+        url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,,,{daily_count},"
         key, fmt = "day", "%Y-%m-%d"
     raw = read(url).decode()
     if capture:

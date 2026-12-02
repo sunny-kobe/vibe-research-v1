@@ -115,6 +115,7 @@ async function monitoring() {
     : '决定复查归档不可用';
   const age = (Date.now() - Date.parse(report.at)) / 1000;
   const healthy = Number.isFinite(age) && age >= 0 && age <= 180;
+  const trend = Object.entries(report.daily_trend || {});
   render('monitor', '<p>状态 ' + esc(healthy ? report.status : 'STALE') +
     ' · 行情时间 ' + esc(report.latest_valid_quote_at) + ' · 运行 ' + esc(report.run_id) +
     ' · 报告 ' + esc(report.report_version) + ' · 规则 ' + esc(report.rule_version) +
@@ -127,7 +128,10 @@ async function monitoring() {
       ' · 分钟线 ' + esc(report.minute_health) + ' · 策略证据 ' + esc(report.strategy_readiness) + '</p>' : '') +
     table(['标的', '当前快照', 'S1-A', 'S1-B', '日 K'], Object.entries(report.results || {}).map(([symbol, row]) =>
       [symbol, row?.status, row?.stages?.['S1-A']?.status, row?.stages?.['S1-B']?.status,
-        report.daily?.[symbol]?.status])));
+        report.daily?.[symbol]?.status])) +
+    (trend.length ? '<p>收盘诊断</p>' + table(['标的', '日 K 日期', 'S2', 'S3', 'S4'],
+      trend.map(([symbol, row]) => [symbol, row?.session_date, ...['S2', 'S3', 'S4'].map(key =>
+        row?.stages?.[key]?.status)])) : ''));
 }
 research().catch(error => {
   select('meta').textContent = error.message;

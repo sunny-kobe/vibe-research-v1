@@ -17,6 +17,7 @@ from time import monotonic
 from uuid import uuid4
 
 from .calendar import CN, coverage, latest_complete_end, phase, previous_trading_day, sessions
+from .daily_trend import evaluate_daily_trend
 from .market import (Quote, complete_bars, eastmoney_bars, eastmoney_quote, final_daily_bar,
                      quote_quality, tencent_bars, tencent_quotes)
 from .review_agenda import scan_archive, sync_local_events
@@ -122,17 +123,17 @@ class Monitor:
                     output[symbol] = {"quote": quote, "quality": quality, "source": source}
         return output
 
-    def bars(self, symbol, cutoff, attempts, closing=None):
+    def bars(self, symbol, cutoff, attempts, closing=None, *, include_history=False):
         period = 101 if closing else 5
         day = cutoff.astimezone(CN).date()
-        prior = day if closing else previous_trading_day(day)
+        prior = (day - timedelta(days=150) if include_history else day) if closing else previous_trading_day(day)
 
         def validate(rows):
             if closing:
                 result = final_daily_bar(rows, cutoff, closing)
                 if not result:
                     raise ValueError("bar confirmation missing")
-                return result
+                return (result, rows) if include_history else result
             current = complete_bars(rows, cutoff)
             prior_bars = complete_bars(rows, datetime.combine(prior, time(15), CN))
             return current, prior_bars
@@ -140,7 +141,8 @@ class Monitor:
         scope = f"{symbol}:{period}"
         for source, call in (
             ("eastmoney", lambda save: eastmoney_bars(symbol, prior, day, period, save)),
-            ("tencent", lambda save: tencent_bars(symbol, period, save)),
+            ("tencent", lambda save: tencent_bars(symbol, period, save, daily_count=100)
+             if include_history else tencent_bars(symbol, period, save)),
         ):
             result = self.source(scope, source, call, validate, attempts)
             if result:
@@ -165,7 +167,7 @@ class Monitor:
                                      or not previous.get("daily_confirmed"))
             candidates = {code: spec["exchange"] + code for code, spec in self.universe.items()}
             symbols = set(candidates.values())
-            if status == "IN_SESSION":
+            if status == "IN_SESSION" or check_close:
                 symbols.update(peer for spec in self.universe.values() for peer in spec.get("peers", []))
             attempts = []
             quotes = self.quotes(sorted(symbols), "close" if check_close else "live", attempts) if (
@@ -178,13 +180,9 @@ class Monitor:
             rid = uuid4().hex
             results = {}
             daily = dict(previous.get("daily", {})) if previous.get("session_date") == str(day) else {}
+            daily_trend = previous.get("daily_trend", {})
             if check_close:
-                for code, key in candidates.items():
-                    if key in quotes:
-                        row, source = self.bars(key, stamp, attempts, closing=quotes[key]["quote"])
-                        if row:
-                            daily[code] = {"status": "CONFIRMED", "date": str(day),
-                                           "close": row.close, "source": source, "round_id": rid}
+                daily_trend = self.closed_trends(candidates, quotes, daily, stamp, rid, attempts)
             intraday = {}
             completed_windows = {}
             if cutoff:
@@ -305,7 +303,7 @@ class Monitor:
                       "data_health": data_health, "quote_health": quote_health, "minute_health": minute_health,
                       "strategy_readiness": strategy_readiness,
                       "calendar": {market: coverage(day, market) for market in ("CN", "HK")},
-                      "daily": daily, "daily_confirmed": len(daily) == len(candidates),
+                      "daily": daily, "daily_confirmed": len(daily) == len(candidates), "daily_trend": daily_trend,
                       "attempts": [{k: v for k, v in item.items() if k != "raw"} for item in attempts]}
             if self.decision_archive is not None:
                 agenda = scan_archive(self.decision_archive, stamp)
@@ -320,6 +318,45 @@ class Monitor:
             self.completed_windows = completed_windows
         self.publish(report)
         return report
+
+    def closed_trends(self, candidates, quotes, daily, stamp, rid, attempts):
+        tracked = {code: key for code, key in candidates.items() if self.universe[code]["role"] != "watch"}
+        peers = {peer for code in tracked for peer in self.universe[code].get("peers", [])}
+        history_keys = set(tracked.values()) | peers
+        requested = sorted((set(candidates.values()) | peers) & quotes.keys())
+        histories, closes = {}, {}
+
+        def collect(key):
+            local = []
+            history = key in history_keys
+            result = self.bars(key, stamp, local, closing=quotes[key]["quote"], include_history=history)
+            return key, result, local
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for key, (result, source), local in pool.map(collect, requested):
+                attempts.extend(local)
+                if result is None:
+                    continue
+                if key in history_keys:
+                    last, histories[key] = result
+                else:
+                    last = result
+                closes[key] = {"status": "CONFIRMED", "date": last.end.date().isoformat(),
+                               "close": last.close, "source": source, "round_id": rid}
+        for code, key in candidates.items():
+            if key in closes:
+                daily[code] = closes[key]
+
+        diagnostics = {}
+        for code, key in tracked.items():
+            required = self.universe[code].get("peers", [])
+            result = evaluate_daily_trend(
+                histories.get(key, ()), histories, required, stamp, closing_verified=key in histories,
+            )
+            result["evidence"] = {"round_id": rid, "symbol_source": closes.get(key, {}).get("source"),
+                                  "peer_sources": {peer: closes.get(peer, {}).get("source") for peer in required}}
+            diagnostics[code] = result
+        return diagnostics
 
     @staticmethod
     def unknown(reason):

@@ -68,6 +68,8 @@ def test_dashboard_chromium_and_missing_fields(tmp_path):
         "latest_valid_quote_at": "2026-12-01T16:15:00+08:00", "results": {"TEST-ETF": None},
         "calendar": {"CN": {"status": "RENEWAL_DUE", "verified_through": "2026-12-31"}},
         "quote_health": "PASS", "minute_health": "PASS", "strategy_readiness": "PARTIAL",
+        "daily_trend": {"TEST-ETF": {"session_date": "2026-12-01",
+                                    "stages": {"S2": {"status": "CANDIDATE"}, "S4": {"status": "UNKNOWN"}}}},
         "decision_reviews": {"status": "PARTIAL", "as_of_date": "2026-12-02", "due": 1,
                              "overdue": 2, "upcoming": 3, "invalid": 1},
     })
@@ -78,6 +80,8 @@ def test_dashboard_chromium_and_missing_fields(tmp_path):
         assert "A 股交易日历待续期，已核验至 2026-12-31" in page.locator("#monitor").inner_text()
         assert "决定复查 2026-12-02 · 今日 1 · 逾期 2 · 待到期 3 · 归档未核验 1" in page.locator("#monitor").inner_text()
         assert "报价 PASS · 分钟线 PASS · 策略证据 PARTIAL" in page.locator("#monitor").inner_text()
+        assert "收盘诊断" in page.locator("#monitor").inner_text()
+        assert "CANDIDATE" in page.locator("#monitor").inner_text()
         assert "10.00% / UNKNOWN" in page.locator("#backtests").inner_text()
         assert "NOT_VERIFIED" in page.locator("#shadow").inner_text()
         assert "S1-A" in page.locator("#shadow").inner_text()
@@ -98,7 +102,7 @@ def test_dashboard_chromium_real_latest_pointers():
         assert pointer["run_id"] in page.locator("#meta").inner_text()
         assert latest["run_id"] in page.locator("#monitor").inner_text()
         assert latest["latest_valid_quote_at"] in page.locator("#monitor").inner_text()
-        assert page.locator("#monitor tbody tr").count() == 7
+        assert page.locator("#monitor table:first-of-type tbody tr").count() == 7
         assert page.locator("#backtests tbody tr").count() > 0
         assert page.locator("#shadow tbody tr").count() > 0
         assert page.locator("#risk tbody tr").count() > 0

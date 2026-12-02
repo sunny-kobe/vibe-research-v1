@@ -16,7 +16,8 @@ import pandas as pd
 
 from .data_quality import fetch_endpoint, read_raw_rows
 from v1_2.calendar import CN, completed_daily
-from v1_2.market import quote_quality, tencent_quotes
+from v1_2.daily_trend import evaluate_daily_trend
+from v1_2.market import Bar, quote_quality, tencent_quotes
 from v1_2.strategy import load_config
 
 
@@ -63,39 +64,30 @@ def evaluate_daily_frame(symbol: str, daily: pd.DataFrame, intraday: pd.DataFram
     now = as_of if as_of is not None else pd.Timestamp.now(tz=CN)
     if now.tzinfo is None:
         now = now.tz_localize(CN)
-    daily = daily.sort_index()
-    last_date = daily.index[-1].date() if not daily.empty else None
-    complete = bool(last_date and completed_daily(last_date, now.to_pydatetime(), close_confirmed))
-    if not complete:
-        stages = {key: _unknown_stage("最新日 K 尚未确认完成", ["completed_daily_kline"])
-                  for key in ("S2", "S3", "S4")}
-    elif len(daily) < 60:
-        stages = {key: _unknown_stage(f"完整日 K 只有 {len(daily)} 根", ["minimum_daily_history"]) for key in ("S2", "S3", "S4")}
-    else:
-        stages = {}
-        close = daily["close"]
-        ma20 = close.rolling(20, min_periods=20).mean()
-        ma60 = close.rolling(60, min_periods=60).mean()
-        recent = daily.tail(20)
-        higher_lows = bool(recent["low"].iloc[-1] > recent["low"].iloc[:10].min())
-        higher_highs = bool(recent["high"].iloc[-1] > recent["high"].iloc[:10].max())
-        ma20_improving = bool(ma20.iloc[-1] >= ma20.iloc[-6])
-        close_last = float(close.iloc[-1])
-        s2_ok = bool(close_last >= ma20.iloc[-1] and ma20_improving)
-        stages["S2"] = {"status": "PASS" if s2_ok else "FAIL", "detail": "完整日 K 站稳 MA20 且 MA20 趋平或改善", "conditions": ["completed_daily_kline", "close_above_ma20", "ma20_not_worsening"], "unmet_conditions": [] if s2_ok else ["close_above_ma20_or_ma20_not_worsening"], "signal": "TRIGGERED" if s2_ok else "NO_SIGNAL", "risk_review": "PENDING", "buy_permission": "UNKNOWN"}
-        s3_ok = bool(higher_lows and higher_highs and ma20_improving and close_last >= ma60.iloc[-1])
-        stages["S3"] = {"status": "PASS" if s3_ok else "FAIL", "detail": "高低点抬升、MA20 改善且收盘站上 MA60", "conditions": ["completed_daily_kline", "higher_highs", "higher_lows", "ma20_improving", "close_above_ma60"], "unmet_conditions": [] if s3_ok else ["higher_highs_or_higher_lows_or_ma60"], "signal": "TRIGGERED" if s3_ok else "NO_SIGNAL", "risk_review": "PENDING", "buy_permission": "UNKNOWN"}
-        ma60_up = bool(ma60.iloc[-1] >= ma60.iloc[-11])
-        s4_core = bool(ma60_up and close_last >= ma60.iloc[-1] and higher_highs)
-        stages["S4"] = {"status": "PARTIAL" if s4_core else "FAIL", "detail": "价格条件通过，但盈利与估值反证缺失", "conditions": ["completed_daily_kline", "ma60_not_worsening", "breakout_continuation", "earnings_counter_evidence", "valuation_counter_evidence"], "unmet_conditions": [] if s4_core else ["ma60_or_breakout"], "signal": "TRIGGERED" if s4_core else "NO_SIGNAL", "risk_review": "UNKNOWN", "buy_permission": "UNKNOWN"}
+    complete_columns = {"open", "high", "low", "close", "volume"} <= set(daily.columns)
+    bars = [
+        Bar(stamp.to_pydatetime() if stamp.tzinfo else stamp.tz_localize(CN).to_pydatetime(),
+            float(row["open"]), float(row["close"]), float(row["high"]), float(row["low"]), float(row["volume"]))
+        for stamp, row in daily.iterrows()
+    ] if complete_columns else []
+    required = CONFIG["universe"].get(symbol, {}).get("peers", [])
+    diagnostics = evaluate_daily_trend(bars, {}, required, now.to_pydatetime(), closing_verified=close_confirmed)
+    stages = diagnostics["stages"]
+    for stage in stages.values():
+        stage["detail"] = "收盘价格与同日参与度诊断"
+        stage["conditions"] = list(stage["checks"])
+        stage["unmet_conditions"] = stage["missing"]
+        stage["signal"] = stage["status"]
+        stage["risk_review"] = "UNKNOWN"
     s1 = {key: _unknown_stage("实时 S1 由 V1.2 Worker 处理", ["live_monitor"])
           for key in ("S1-A", "S1-B")}
-    for stage in stages.values():
-        if stage["status"] != "UNKNOWN":
-            stage["legacy_price_diagnostic"] = stage["signal"]
-            stage["status"] = stage["signal"] = "NOT_VERIFIED"
+    daily_complete = diagnostics["latest_completed_close"] is not None
+    if not complete_columns and not daily.empty:
+        stamp = daily.index.max()
+        daily_complete = completed_daily(stamp.date(), now.to_pydatetime(), close_confirmed)
     return {"symbol": symbol, "rule_version": CONFIG["rule_version"], "stages": {**s1, **stages},
-            "daily_complete": complete, "latest_daily_date": str(last_date),
+            "daily_complete": daily_complete,
+            "latest_daily_date": diagnostics["session_date"], "daily_metrics": diagnostics["metrics"],
             "funding": {"S1": {"cap": CONFIG["stage_caps_cny"]["S1"], "status": "UNKNOWN"}},
             "mode": "shadow", "notification": "suppressed_shadow_mode"}
 
@@ -123,7 +115,7 @@ def evaluate(symbol: str, out_root: Path) -> dict[str, Any]:
         "data": {"daily_rows": len(daily), "daily_source": daily_result.get("envelope", {}).get("primary_source"), "daily_fetched_at": daily_result.get("envelope", {}).get("fetched_at"), "intraday_rows": len(intraday), "intraday_source": intraday_result.get("envelope", {}).get("primary_source")},
         "formal_rules": {"status": CONFIG["formal_rule_status"]},
         "notification": "suppressed_shadow_mode",
-        "limits": ["S1-S4 不生成交易指令", "S2-S4 只使用已完成日 K", "金额仅做上限状态检查，不替用户确认 S2-S4 金额", "信号触发、风险审核和买入许可分开记录", "S2–S4 价格诊断尚未逐条核对正式规则"],
+        "limits": ["S1-S4 不生成交易指令", "S2-S4 只使用已完成日 K", "金额仅做上限状态检查，不替用户确认 S2-S4 金额", "信号触发、风险审核和买入许可分开记录", "S2–S4 诊断阈值仍待正式验收，历史审计缺少同日参与度输入"],
     }
     return result
 
