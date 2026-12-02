@@ -102,8 +102,10 @@ class Monitor:
             def validate(value):
                 if not isinstance(value, Quote):
                     raise ValueError(value or "MISSING_SECURITY")
-                checked = quote_quality(value, symbol, datetime.now(timezone.utc),
-                                        self.params["quote_max_age_seconds"], mode, limit)
+                received_at = datetime.now(timezone.utc)
+                checked = quote_quality(value, symbol, received_at,
+                                        self.params["quote_max_age_seconds"], mode, limit,
+                                        received_at=received_at)
                 if checked["status"] != "PASS":
                     raise ValueError(",".join(checked["errors"]))
                 return value, checked
@@ -249,6 +251,7 @@ class Monitor:
                 spec = self.universe[code]
                 packet = quotes.get(key, {})
                 record = {"quote_time": packet.get("quality", {}).get("quote_time"),
+                          "quote_quality": packet.get("quality"),
                           "source": packet.get("source"), "status": "PASS" if packet else "UNKNOWN"}
                 results[code] = record
                 if spec["role"] == "watch":
@@ -284,6 +287,7 @@ class Monitor:
                 for path, stage in stages.items():
                     stage["evidence"] = {"round_id": rid, "rule_version": self.config["rule_version"],
                                          "implementation_version": self.config["implementation_version"], "quote": asdict(quote) if quote else None,
+                                         "quote_quality": packet.get("quality"),
                                          "bar_source": source, "bar_end": bar_end, "bar_round_id": source_round,
                                          "quote_source": packet.get("source")}
                     if stage["status"] == "TECHNICAL_TRIGGER":

@@ -112,6 +112,19 @@ def test_freshness_is_contextual_and_trading_date_required():
     assert quote_quality(replace(q, at=now - timedelta(seconds=30)), q.symbol, now, 90)["status"] == "PASS"
 
 
+def test_quote_quality_separates_quote_age_from_vendor_delay():
+    now = datetime(2026, 12, 1, 10, 30, tzinfo=CN)
+    q = quote(now)
+    checked = quote_quality(q, q.symbol, now + timedelta(seconds=10), 90,
+                            received_at=now + timedelta(seconds=2))
+    assert checked["quote_age_seconds"] == 10
+    assert checked["vendor_delay_seconds"] == 2
+    ahead = quote_quality(q, q.symbol, now + timedelta(seconds=10), 90,
+                          received_at=now - timedelta(seconds=1))
+    assert ahead["status"] == "UNKNOWN"
+    assert "VENDOR_TIMESTAMP_AHEAD_OF_RECEIPT" in ahead["errors"]
+
+
 def test_daily_completion_and_lunch():
     now = datetime(2026, 12, 1, 15, 10, tzinfo=CN)
     q = quote(now, 10)

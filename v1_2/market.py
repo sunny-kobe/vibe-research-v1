@@ -110,14 +110,22 @@ def eastmoney_quote(symbol, capture=None):
                  book("f51") / scale, book("f52") / scale), raw
 
 
-def quote_quality(quote: Quote, symbol: str, now: datetime, max_age: int, mode="live", require_limit=True):
+def quote_quality(quote: Quote, symbol: str, now: datetime, max_age: int, mode="live", require_limit=True,
+                  received_at=None):
     if mode not in {"live", "close", "historical"}:
         raise ValueError("invalid quality mode")
     age = (now - quote.at).total_seconds()
-    result = {"mode": mode, "quote_age_seconds": age, "vendor_delay_seconds": None,
+    vendor_delay = None
+    if received_at is not None:
+        if received_at.utcoffset() is None:
+            raise ValueError("received_at must include timezone")
+        vendor_delay = (received_at - quote.at).total_seconds()
+    result = {"mode": mode, "quote_age_seconds": age, "vendor_delay_seconds": vendor_delay,
               "raw_quote_time": quote.raw_time, "raw_date": quote.at.date().isoformat(),
               "quote_time": quote.at.isoformat(), "received_at": now.isoformat()}
     errors = []
+    if vendor_delay is not None and vendor_delay < 0:
+        errors.append("VENDOR_TIMESTAMP_AHEAD_OF_RECEIPT")
     if quote.symbol != symbol or not SYMBOL.fullmatch(symbol) or quote.currency != "CNY":
         errors.append("SECURITY_IDENTITY")
     if quote.at.utcoffset() != timedelta(hours=8):
