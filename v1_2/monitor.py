@@ -38,6 +38,7 @@ class Monitor:
         self.db_path, self.ledger, self.report = db_path, ledger, Path(report)
         self.config_id = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
         self.backoff = {}
+        self.completed_windows = {}
         self.stock_api = os.getenv("VIBE_STOCK_API_BIN")
         self.holdings_view = holdings_view
         self.accounts_snapshot = accounts_snapshot
@@ -154,7 +155,10 @@ class Monitor:
                 status = phase(now)
             except ValueError:
                 status = "CALENDAR_NOT_VERIFIED"
-            day = now.astimezone(CN).date()
+            local = now.astimezone(CN)
+            day = local.date()
+            if status == "IN_SESSION" and local.time() >= time(14, 57):
+                status = "CLOSING_AUCTION"
             postclose = status == "CLOSED" and bool(sessions(day))
             # Recheck the close when daily confirmation was incomplete.
             check_close = postclose and (end or previous.get("session_date") != str(day)
@@ -182,16 +186,47 @@ class Monitor:
                             daily[code] = {"status": "CONFIRMED", "date": str(day),
                                            "close": row.close, "source": source, "round_id": rid}
             intraday = {}
+            completed_windows = {}
             if cutoff:
-                keys = [key for code, key in candidates.items() if self.universe[code]["role"] != "watch"]
+                fresh = []
+                for code, key in candidates.items():
+                    if self.universe[code]["role"] == "watch":
+                        continue
+                    cached = self.completed_windows.get(key)
+                    if cached and cached[0] == cutoff:
+                        _, bars, source, source_round = cached
+                        completed_windows[key] = cached
+                        intraday[key] = bars, source, source_round
+                        attempts.append({"scope": f"{key}:5", "source": source, "at": stamp.isoformat(),
+                                         "status": "REUSED", "reason": "SAME_COMPLETE_WINDOW", "raw": None,
+                                         "source_round_id": source_round})
+                    else:
+                        fresh.append(key)
+
                 def collect(key):
-                    local = []
-                    result = self.bars(key, cutoff, local)
-                    return result, local
-                with ThreadPoolExecutor(max_workers=4) as pool:
-                    for key, (result, local) in zip(keys, pool.map(collect, keys)):
-                        intraday[key] = result
-                        attempts.extend(local)
+                    local_attempts = []
+                    result = self.bars(key, cutoff, local_attempts)
+                    return result, local_attempts
+
+                if fresh:
+                    with ThreadPoolExecutor(max_workers=4) as pool:
+                        for key, ((bars, source), local_attempts) in zip(fresh, pool.map(collect, fresh)):
+                            source_round = rid if bars else None
+                            intraday[key] = bars, source, source_round
+                            if bars:
+                                completed_windows[key] = cutoff, bars, source, source_round
+                            attempts.extend(local_attempts)
+
+            stamp = datetime.now(timezone.utc)
+            if status == "IN_SESSION":
+                for key, packet in list(quotes.items()):
+                    valid = quote_quality(packet["quote"], key, stamp, self.params["quote_max_age_seconds"],
+                                          require_limit=not key.startswith(("sh000", "sz399")))
+                    if valid["status"] != "PASS":
+                        quotes.pop(key)
+                        attempts.append({"scope": key, "source": packet["source"], "at": stamp.isoformat(),
+                                         "status": "EXPIRED", "reason": ",".join(valid["errors"]), "raw": None})
+
             for code, key in candidates.items():
                 spec = self.universe[code]
                 packet = quotes.get(key, {})
@@ -210,21 +245,16 @@ class Monitor:
                     record["stages"] = self.unknown("COMPLETE_BAR_REQUIRED")
                     continue
                 bar_end = cutoff.isoformat()
-                bar_pair, source = intraday[key]
+                bar_pair, source, source_round = intraday[key]
                 bars, prior_bars = bar_pair or ([], [])
                 peers = {}
                 for peer in spec.get("peers", []):
                     peer_quote = quotes.get(peer, {}).get("quote")
-                    peers[peer] = (peer_quote.change_pct if peer_quote and quote
+                    peers[peer] = (peer_quote.change_pct if peer_quote and quote and peer_quote.at >= cutoff
                                    and abs((peer_quote.at - quote.at).total_seconds()) <= self.params["poll_seconds"]
                                    else None)
-                # Expire early observations if requests in this cycle took too long.
-                evaluated_at = datetime.now(timezone.utc)
-                quote_gate = quote is not None and quote_quality(
-                    quote, key, evaluated_at, self.params["quote_max_age_seconds"]
-                )["status"] == "PASS"
-                if quote_gate and quote.at < cutoff:
-                    quote_gate = False
+                evaluated_at = stamp
+                quote_gate = quote is not None and quote.at >= cutoff
                 hk = None
                 if spec.get("hk_evidence_required"):
                     hk = {"session": phase(evaluated_at, "HK"), "settlement_currency": "CNY",
@@ -236,7 +266,7 @@ class Monitor:
                 for path, stage in stages.items():
                     stage["evidence"] = {"round_id": rid, "rule_version": self.config["rule_version"],
                                          "implementation_version": self.config["implementation_version"], "quote": asdict(quote) if quote else None,
-                                         "bar_source": source, "bar_end": bar_end,
+                                         "bar_source": source, "bar_end": bar_end, "bar_round_id": source_round,
                                          "quote_source": packet.get("source")}
                     if stage["status"] == "TECHNICAL_TRIGGER":
                         self.trigger(db, code, path, cutoff, evaluated_at, stage)
@@ -247,13 +277,19 @@ class Monitor:
             if previous.get("latest_valid_quote_at"):
                 valid_times.append(previous["latest_valid_quote_at"])
             last_valid = max(valid_times, default=None)
-            monitor_status = ("DEGRADED" if status == "IN_SESSION" and any(
-                row["status"] != "PASS" or (cutoff and row.get("stages") and any(
-                    stage["status"] == "UNKNOWN" for stage in row["stages"].values()))
-                for row in results.values()) else status)
-            data_health = previous.get("data_health", "NOT_CHECKED")
+            quote_health = "NOT_CHECKED"
             if status == "IN_SESSION" or check_close:
-                data_health = "PASS" if all(key in quotes for key in candidates.values()) else "DEGRADED"
+                quote_health = "PASS" if all(key in quotes for key in symbols) else "DEGRADED"
+            minute_health = "NOT_CHECKED"
+            strategy_readiness = "NOT_EVALUATED"
+            if intraday:
+                minute_health = "PASS" if all(bars for bars, _, _ in intraday.values()) else "DEGRADED"
+                strategy_readiness = ("PARTIAL" if any(stage["status"] == "UNKNOWN"
+                    for row in results.values() for stage in row.get("stages", {}).values()) else "READY")
+            data_health = previous.get("data_health", "NOT_CHECKED")
+            if quote_health != "NOT_CHECKED":
+                data_health = "DEGRADED" if "DEGRADED" in {quote_health, minute_health} else "PASS"
+            monitor_status = "DEGRADED" if status == "IN_SESSION" and data_health == "DEGRADED" else status
             old_health = previous.get("data_health")
             if status == "IN_SESSION" and old_health in {"PASS", "DEGRADED"} and old_health != data_health:
                 level = "DATA_RECOVERED" if data_health == "PASS" else "DATA_DEGRADED"
@@ -266,7 +302,8 @@ class Monitor:
                       "formal_rule_status": self.config["formal_rule_status"], "config_sha256": self.config_id,
                       "config": self.config, "at": stamp.isoformat(), "status": monitor_status,
                       "session_date": str(day), "latest_valid_quote_at": last_valid, "results": results,
-                      "data_health": data_health,
+                      "data_health": data_health, "quote_health": quote_health, "minute_health": minute_health,
+                      "strategy_readiness": strategy_readiness,
                       "calendar": {market: coverage(day, market) for market in ("CN", "HK")},
                       "daily": daily, "daily_confirmed": len(daily) == len(candidates),
                       "attempts": [{k: v for k, v in item.items() if k != "raw"} for item in attempts]}
@@ -280,6 +317,7 @@ class Monitor:
                            [(rid, a["scope"], a["source"], a["at"], a["status"], a["reason"], a["raw"])
                             for a in attempts])
             db.commit()
+            self.completed_windows = completed_windows
         self.publish(report)
         return report
 
@@ -354,7 +392,8 @@ def main():
     args = parser.parse_args()
     if args.action == "health":
         report = read_summary(args.db)
-        health = {key: report.get(key) for key in ("run_id", "at", "status", "mode", "latest_valid_quote_at", "calendar", "decision_reviews")}
+        health = {key: report.get(key) for key in ("run_id", "at", "status", "mode", "latest_valid_quote_at", "calendar", "decision_reviews",
+                   "quote_health", "minute_health", "strategy_readiness")}
         if report:
             health["heartbeat_age_seconds"] = (datetime.now(timezone.utc) - datetime.fromisoformat(report["at"])).total_seconds()
         print(encode(health))

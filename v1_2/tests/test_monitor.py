@@ -259,14 +259,70 @@ def test_worker_records_fresh_source_trigger_and_feed_failure(tmp_path, monkeypa
     assert stage["status"] == "TECHNICAL_TRIGGER"
     assert stage["funding"]["status"] == "PENDING_VERIFICATION"
     assert stage["same_slot_volume"]["prior_date"] == "2026-11-30"
+    assert report["minute_health"] == "PASS"
+    assert report["strategy_readiness"] == "READY"
+
+    def stale_peer(keys, capture):
+        quotes, raw = native(keys, capture)
+        peer = "sz399006"
+        earlier = bars[-1].end - timedelta(seconds=1)
+        quotes[peer] = replace(quotes[peer], at=earlier)
+        return quotes, raw
+
+    with monkeypatch.context() as peers_only:
+        peers_only.setattr("v1_2.monitor.tencent_quotes", stale_peer)
+        uncovered = service.acquire(False)
+    assert uncovered["status"] == "IN_SESSION"
+    assert uncovered["data_health"] == "PASS"
+    assert uncovered["strategy_readiness"] == "PARTIAL"
+    assert "SYNCHRONIZED_PARTICIPATION" in uncovered["results"]["159915"]["stages"]["S1-A"]["missing"]
+
+    now += timedelta(seconds=45)
+    repeated = service.acquire(False)
+    repeated_stage = repeated["results"]["159915"]["stages"]["S1-A"]
+    assert repeated_stage["evidence"]["bar_round_id"] == report["run_id"]
+    assert repeated_stage["evidence"]["quote"]["at"] != stage["evidence"]["quote"]["at"]
+    assert [a["status"] for a in repeated["attempts"] if a["scope"].endswith(":5")] == ["REUSED"]
+
+    now = bars[-1].end + timedelta(minutes=5, seconds=10)
+    monkeypatch.setattr("v1_2.monitor.eastmoney_bars", failed)
+    monkeypatch.setattr("v1_2.monitor.tencent_bars", failed)
+    missing = service.acquire(False)
+    unavailable = missing["results"]["159915"]["stages"]["S1-A"]
+    assert unavailable["status"] == "UNKNOWN"
+    assert unavailable["evidence"]["bar_round_id"] is None
+    assert missing["quote_health"] == "PASS"
+    assert missing["minute_health"] == "DEGRADED"
+    assert missing["status"] == "DEGRADED"
     monkeypatch.setattr("v1_2.monitor.tencent_quotes", failed)
     monkeypatch.setattr("v1_2.monitor.eastmoney_quote", failed)
     next_report = service.acquire(False)
     assert next_report["results"]["159915"]["stages"]["S1-A"]["status"] == "UNKNOWN"
-    assert next_report["latest_valid_quote_at"] == report["latest_valid_quote_at"]
+    assert next_report["latest_valid_quote_at"] == missing["latest_valid_quote_at"]
     with closing(connect(service.db_path)) as db:
         assert db.execute("SELECT COUNT(*) FROM events").fetchone() == (1,)
         assert db.execute("SELECT COUNT(*) FROM outbox").fetchone() == (0,)
         found = db.execute("SELECT source,raw FROM attempts WHERE round_id=? AND scope=?",
                            (report["run_id"], "sz159915:5")).fetchone()
         assert found == ("eastmoney", "SYNTHETIC_BARS")
+
+
+def test_closing_auction_does_not_count_as_live_outage(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 1, 14, 57, 15, tzinfo=CN)
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    def no_continuous_quote(*_):
+        pytest.fail("continuous-book quote should not be requested during auction")
+
+    monkeypatch.setattr("v1_2.monitor.datetime", Frozen)
+    monkeypatch.setattr("v1_2.monitor.tencent_quotes", no_continuous_quote)
+    service = Monitor(load_config(), tmp_path / "events.db", tmp_path / "unused.json", tmp_path / "latest.json")
+    result = service.acquire(False)
+    assert result["status"] == "CLOSING_AUCTION"
+    assert result["quote_health"] == "NOT_CHECKED"
+    assert result["strategy_readiness"] == "NOT_EVALUATED"
+    assert result["attempts"] == []

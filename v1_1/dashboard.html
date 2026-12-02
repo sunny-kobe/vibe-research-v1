@@ -123,6 +123,8 @@ async function monitoring() {
       ? '<p>A 股交易日历待续期，已核验至 ' + esc(report.calendar.CN.verified_through) + '。</p>'
       : '') +
     (reviews ? '<p>' + reviewText + '</p>' : '') +
+    (report.quote_health ? '<p>报价 ' + esc(report.quote_health) +
+      ' · 分钟线 ' + esc(report.minute_health) + ' · 策略证据 ' + esc(report.strategy_readiness) + '</p>' : '') +
     table(['标的', '当前快照', 'S1-A', 'S1-B', '日 K'], Object.entries(report.results || {}).map(([symbol, row]) =>
       [symbol, row?.status, row?.stages?.['S1-A']?.status, row?.stages?.['S1-B']?.status,
         report.daily?.[symbol]?.status])));

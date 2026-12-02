@@ -35,6 +35,10 @@ tail -f work/v1_2/monitor.log
 
 停止时先用 `ps -p "$(cat work/v1_2/monitor.pid)" -o pid=,command=` 确认相应进程属于本项目，再执行 `kill -TERM "$(cat work/v1_2/monitor.pid)"`。SQLite 进程锁避免重复监控。健康检查返回当前心跳年龄、市场状态和最后有效行情时间。数据及日志位于本地 `work/v1_2/`。
 
+盘中每轮重新获取报价，并在策略评估前复查新鲜度。已验证的完整 5 分钟窗口只可在同一标的、同一截止时间复用，复用记录标为 `REUSED`，策略证据的 `bar_round_id` 指向首次取到该窗口的运行。切换到新的截止点或进程重启后重新取数。新窗口取数失败时，策略保持 UNKNOWN。
+
+面板分别显示报价、分钟线和策略证据。数据源失败但备用数据通过同样校验时，行情仍可用。策略专有证据不足时，策略保持部分就绪。收盘集合竞价使用单独的时段状态。
+
 ```sh
 python -m v1_1.run_audit
 python -m v1_2.dashboard
