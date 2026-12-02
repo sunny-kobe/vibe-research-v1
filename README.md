@@ -291,7 +291,7 @@ python -m v1_2.decision verify "$previous_decision"
 ```sh
 umask 077
 decision_revision=".local/decisions/original-revision.json"
-python -m v1_2.retrospective "$decision_revision" .local/execution.json --opening .local/history/opening-point.json --closing .local/history/closing-point.json > .local/outcome.json
+python -m v1_2.retrospective "$decision_revision" .local/execution.json --opening .local/history/opening-point.json --closing .local/history/closing-point.json --decision-archive .local/decisions > .local/outcome.json
 # 若决定已经有后续版本，请将下一行改为当前最新归档。
 previous_revision="$decision_revision"
 python -m v1_2.decision record .local/revisited-decision.json --review .local/review.json --previous "$previous_revision" --retrospective .local/outcome.json
@@ -300,7 +300,7 @@ python -m v1_2.decision record .local/revisited-decision.json --review .local/re
 - `PENDING` 表示待核对，`CONFIRMED_NO_FILL` 表示已经核对账单且未成交。这两种状态的 `fills` 必须为空。发现可能相关的同账户买入但未关联时，继续保留待核验。手工勾选的成交须与期末已确认流水中的账户、证券、买入类型和日期匹配，且发生在所选决定之后。
 - 报告以明确关联的成交份额为范围。已验证的未平仓份额可按期末市价拆出价格变动、实际成交相对估值点的价差与费用。缺费用、期末报价早于最后一笔成交、后续卖出、拆股、分红或补录早期同账户交易时保留成交核对，暂不归因。收益来自盈利增长、估值变化还是市场因素仍需要独立研究证据。
 - 可用 `--benchmark` 提供用户已确认的人民币总回报序列。格式为 `version: 1`、`confirmed: true`、`basis: "TOTAL_RETURN_CNY"`、`weights` 和 `observations`。权重例为 `{"VOO":".70","QQQM":".30"}`。每个观测含带时区的 `at`、`source_ref`、`VOO` 和 `QQQM` 的总回报值。每笔成交和期末都要有同期观测。以每笔实际含费投入为基准资本，按给定比例买入后持有，缺观测时基准差额保持未知。
-- 归档时成交报告必须指向本决定链上存在且内容一致的原始版本。后续决定和复盘追加为新版本。当前按单条决定复核，跨决定的成交 ID 排重、卖出后批次归因、收益归因及真实账单验收仍待完成。
+- 归档时成交报告必须指向本决定链上存在且内容一致的原始版本。后续决定和复盘追加为新版本。指定 `--decision-archive` 后，已经被其他决定链关联的成交 ID 会保持待核验，不会重复归因。卖出后批次归因、收益归因及真实账单验收仍待完成。
 
 ### 决策复查清单
 

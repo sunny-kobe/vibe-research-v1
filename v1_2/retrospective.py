@@ -39,6 +39,39 @@ def checkpoint(path, window, now, symbol=None):
     return at, scope, values, evidence | {"checkpoint_at": at.isoformat()}, trades
 
 
+def linked_trade_owners(archive, current_decision_id):
+    """Return trade IDs already attributed to a different decision chain."""
+    if archive is None:
+        return {}
+    root = Path(archive)
+    if not root.is_dir():
+        raise ValueError("DECISION_ARCHIVE_UNAVAILABLE")
+    owners = {}
+    for path in sorted(root.glob("*.json")):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("INVALID_DECISION_ARCHIVE_PATH")
+        try:
+            record = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+            decision_id = record["decision_id"]
+            report = record.get("retrospective", {}).get("report", {})
+            fills = report.get("execution", {}).get("fills", [])
+            if decision_id == current_decision_id:
+                continue
+            for fill in fills:
+                trade_id = fill["trade_id"]
+                if not text(trade_id):
+                    raise ValueError("INVALID_RECORDED_TRADE_ID")
+                prior = owners.get(trade_id)
+                if prior is not None and prior != decision_id:
+                    raise ValueError("TRADE_ID_HAS_MULTIPLE_DECISION_OWNERS")
+                owners[trade_id] = decision_id
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            if str(exc) in {"INVALID_RECORDED_TRADE_ID", "TRADE_ID_HAS_MULTIPLE_DECISION_OWNERS"}:
+                raise
+            raise ValueError("INVALID_DECISION_ARCHIVE") from exc
+    return owners
+
+
 def link_fills(spec, candidates, after, through):
     if (type(spec.get("version")) is not int or spec["version"] != 1
             or spec.get("status") not in {"PENDING", "CONFIRMED", "CONFIRMED_NO_FILL"}
@@ -110,7 +143,8 @@ def compare_benchmark(baseline, fills, close, pnl):
         return {"status": "UNKNOWN", "reason": "BENCHMARK_OBSERVATIONS_OR_BASIS_UNVERIFIED"}
 
 
-def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAULT_CONFIG, benchmark=None, now=None):
+def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAULT_CONFIG, benchmark=None,
+                     decision_archive=None, now=None):
     now = now or datetime.now(timezone.utc)
     archived, decision_hash = read_verified_revision(decision_path)
     symbol = position_code(archived["symbol"])
@@ -153,6 +187,14 @@ def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAU
             out["execution"]["status"] = "CONFIRMED_NO_FILL"
         elif spec["status"] == "CONFIRMED_NO_FILL":
             out["execution"]["reason"] = "UNRESOLVED_SAME_ACCOUNT_TRADES"
+        return out
+
+    owners = linked_trade_owners(decision_archive, archived["decision_id"])
+    duplicate_trade_ids = sorted({fill["trade_id"] for fill in fills if fill["trade_id"] in owners})
+    if duplicate_trade_ids:
+        out["execution"].update(status="PENDING_VERIFICATION", duplicate_trade_ids=duplicate_trade_ids,
+                                 reason="TRADE_ID_ALREADY_LINKED_TO_OTHER_DECISION")
+        out["attribution"]["reason"] = "TRADE_ID_ALREADY_LINKED_TO_OTHER_DECISION"
         return out
 
     units = sum(row["units"] for row in fills)
@@ -225,11 +267,13 @@ def main():
     parser.add_argument("--opening", type=Path, required=True)
     parser.add_argument("--closing", type=Path, required=True)
     parser.add_argument("--benchmark", type=Path)
+    parser.add_argument("--decision-archive", type=Path)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     args = parser.parse_args()
     try:
         report = review_execution(args.decision, args.opening, args.closing, read_json(args.execution),
-                                  config_path=args.config, benchmark=read_json(args.benchmark) if args.benchmark else None)
+                                  config_path=args.config, benchmark=read_json(args.benchmark) if args.benchmark else None,
+                                  decision_archive=args.decision_archive)
         print(encode(report))
     except AccountEvidenceError as exc:
         parser.exit(1, f"account evidence unavailable: {exc}\n")

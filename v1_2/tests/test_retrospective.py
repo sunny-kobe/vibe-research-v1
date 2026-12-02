@@ -82,6 +82,20 @@ def test_partial_fills_and_pricing_attribution(case):
     assert result["decision_sha256"] == sha256(case[0].read_bytes()).hexdigest()
 
 
+def test_cross_decision_trade_id_is_held_for_manual_reconciliation(case, tmp_path):
+    decision, _, _, _, _ = case
+    archive = tmp_path / "decision-archive"
+    archive.mkdir()
+    (archive / "other.json").write_text(json.dumps({
+        "version": 1, "decision_id": "other-decision", "revision": 1,
+        "retrospective": {"report": {"execution": {"fills": [{"trade_id": "one"}]}}},
+    }))
+    result = run(case, decision_archive=archive)
+    assert result["execution"]["status"] == "PENDING_VERIFICATION"
+    assert result["execution"]["duplicate_trade_ids"] == ["one"]
+    assert result["attribution"]["reason"] == "TRADE_ID_ALREADY_LINKED_TO_OTHER_DECISION"
+
+
 def test_missing_id_duplicate_and_before_decision_are_rejected(case):
     _, _, closing, fill, spec = case
     with pytest.raises(ValueError, match="EXECUTION_TIME_MISMATCH"):
