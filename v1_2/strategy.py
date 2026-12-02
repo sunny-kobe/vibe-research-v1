@@ -12,6 +12,101 @@ from .portfolio import position_code, quantity, reconcile
 DEFAULT_CONFIG = Path(__file__).with_name("strategy-v3.5.json")
 
 
+def validate_hk_context(context, quote, now, params):
+    """Validate timestamped Hong Kong evidence without accepting placeholders."""
+    missing = []
+    if not isinstance(context, dict):
+        return {"status": "UNKNOWN", "missing": ["HK_CONTEXT"]}
+
+    session = context.get("session")
+    if session not in {"IN_SESSION", "LUNCH", "CLOSED", "PRE_OPEN"}:
+        missing.append("HK_SESSION")
+    elif session != "IN_SESSION":
+        missing.append("HK_SESSION_NOT_SYNCHRONIZED")
+
+    evidence_times = []
+
+    def evidence(row, required):
+        if not isinstance(row, dict) or any(row.get(key) in (None, "") for key in required):
+            return None
+        try:
+            observed = datetime.fromisoformat(row["as_of"])
+        except (TypeError, ValueError):
+            return None
+        if observed.utcoffset() is None:
+            return None
+        age = (now - observed).total_seconds()
+        if age < 0 or age > params["quote_max_age_seconds"]:
+            return None
+        evidence_times.append(observed)
+        return row
+
+    index = evidence(context.get("index"), ("value", "change_pct", "as_of", "source_ref"))
+    try:
+        index_valid = index is not None and isfinite(float(index["value"])) and float(index["value"]) > 0
+    except (TypeError, ValueError, OverflowError):
+        index_valid = False
+    if not index_valid:
+        missing.append("HK_INDEX_EVIDENCE")
+
+    breadth = evidence(context.get("breadth"),
+                       ("advancing", "declining", "total", "improving", "as_of", "source_ref"))
+    if breadth is None:
+        missing.append("HK_BREADTH_EVIDENCE")
+    else:
+        try:
+            advancing, declining, total = (int(breadth[key]) for key in ("advancing", "declining", "total"))
+            if min(advancing, declining, total) < 0 or total <= 0 or advancing + declining > total:
+                raise ValueError
+            if breadth["improving"] is not True:
+                missing.append("HK_BREADTH_NOT_IMPROVING")
+        except (TypeError, ValueError, OverflowError):
+            missing.append("HK_BREADTH_EVIDENCE")
+
+    iopv = evidence(context.get("iopv"), ("value", "as_of", "source_ref"))
+    if iopv is None:
+        missing.append("HK_IOPV_EVIDENCE")
+    else:
+        try:
+            if not isfinite(float(iopv["value"])) or float(iopv["value"]) <= 0:
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            missing.append("HK_IOPV_EVIDENCE")
+
+    fx = evidence(context.get("fx"), ("currency", "cny_per_hkd", "as_of", "source_ref"))
+    if fx is None or fx.get("currency") != "HKD":
+        missing.append("HK_FX_EVIDENCE")
+    else:
+        try:
+            if not isfinite(float(fx["cny_per_hkd"])) or float(fx["cny_per_hkd"]) <= 0:
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            missing.append("HK_FX_EVIDENCE")
+
+    premium_pct = None
+    if quote is None or iopv is None:
+        missing.append("HK_PREMIUM_UNAVAILABLE")
+    else:
+        try:
+            premium_pct = (float(quote.price) - float(iopv["value"])) / float(iopv["value"])
+            if not isfinite(premium_pct):
+                raise ValueError
+            if abs(premium_pct) > params["hk_max_premium_pct"]:
+                missing.append("HK_PREMIUM_LIMIT")
+        except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+            missing.append("HK_PREMIUM_UNAVAILABLE")
+
+    if len(evidence_times) > 1:
+        span = (max(evidence_times) - min(evidence_times)).total_seconds()
+        if span > params["quote_max_age_seconds"]:
+            missing.append("HK_EVIDENCE_NOT_SYNCHRONIZED")
+
+    return {"status": "PASS" if not missing else "UNKNOWN", "missing": sorted(set(missing)),
+            "participation": not any(item in missing for item in
+                                     ("HK_BREADTH_EVIDENCE", "HK_BREADTH_NOT_IMPROVING")),
+            "premium_pct": premium_pct, "session": session}
+
+
 def load_config(path=DEFAULT_CONFIG):
     cfg = json.loads(Path(path).read_text(encoding="utf-8"))
     if cfg["rule_version"] != "V3.5" or cfg["report_version"] != "1.2":
@@ -281,15 +376,16 @@ def evaluate(symbol, bars, quote, quote_status, peers, cfg, now, ledger_path, hk
         missing = []
         if quote is None or quote_status != "PASS":
             missing.append("LIVE_QUOTE")
-        if not peers or not all(value is not None for value in peers.values()):
+        hk_quality = None
+        if instrument.get("hk_evidence_required"):
+            hk_quality = validate_hk_context(hk, quote, now, p)
+            result["hk_context"] = hk_quality
+            result["participation"] = {"hk_breadth": hk_quality["participation"]}
+            missing.extend(hk_quality["missing"])
+        elif not peers or not all(value is not None for value in peers.values()):
             missing.append("SYNCHRONIZED_PARTICIPATION")
         if comparison is None:
             missing.append("PRIOR_SAME_SLOT_VOLUME")
-        if instrument.get("hk_evidence_required"):
-            # No live IOPV, HK index/constituent breadth or FX fixture is approved.
-            # Keep this path closed until the complete timestamped feed exists.
-            missing.append("HK_BREADTH_IOPV_FX_NOT_VERIFIED")
-            result["hk_context"] = hk
         if missing:
             result.update(status="UNKNOWN", missing=missing)
             continue
@@ -309,7 +405,8 @@ def evaluate(symbol, bars, quote, quote_status, peers, cfg, now, ledger_path, hk
         book = (expected_limits == (quote.upper, quote.lower) and 0 < quote.bid <= quote.ask < quote.upper and quote.bid > quote.lower
                 and quote.ask_size > 0 and quote.bid_size > 0)
         result["conditions"].update(
-            participation=all(value > 0 for value in peers.values()),
+            participation=(hk_quality["participation"] if hk_quality is not None
+                           else all(value > 0 for value in peers.values())),
             executable=book and entry < quote.upper and
             (quote.ask - quote.bid) / quote.ask <= p["max_spread_pct"] and quote.amount >= p["min_amount_cny"],
             within_entry=stop > 0 and result["confirm_price"] <= entry <= cap,

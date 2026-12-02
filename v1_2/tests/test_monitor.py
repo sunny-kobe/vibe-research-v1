@@ -16,7 +16,7 @@ from v1_2.calendar import CN, completed_daily, latest_complete_end, phase
 from v1_2.market import Bar, Quote, complete_bars, final_daily_bar, quote_quality
 from v1_2.monitor import Monitor, health_snapshot
 from v1_2.state import connect, drain, queue
-from v1_2.strategy import evaluate, load_config, structures
+from v1_2.strategy import evaluate, load_config, structures, validate_hk_context
 
 
 def ledger_frame(days, opens, closes=None):
@@ -205,6 +205,30 @@ def test_s1_paths_and_funding_independent(tmp_path, path):
     assert near["status"] == "REJECTED"
     assert near["near_pressure"] == 10.075
     assert not near["conditions"]["reward_risk"]
+
+
+def test_hk_context_requires_timestamped_index_breadth_iopv_fx_and_premium():
+    cfg = load_config()
+    now = datetime(2026, 12, 1, 10, 30, tzinfo=CN)
+    quote_value = quote(now, 10.06)
+    complete = {
+        "session": "IN_SESSION",
+        "index": {"value": 1000, "change_pct": 1.2, "as_of": now.isoformat(), "source_ref": "synthetic-index"},
+        "breadth": {"advancing": 35, "declining": 15, "total": 60, "improving": True,
+                    "as_of": now.isoformat(), "source_ref": "synthetic-breadth"},
+        "iopv": {"value": 10.0, "as_of": now.isoformat(), "source_ref": "synthetic-iopv"},
+        "fx": {"currency": "HKD", "cny_per_hkd": 0.92, "as_of": now.isoformat(), "source_ref": "synthetic-fx"},
+    }
+    checked = validate_hk_context(complete, quote_value, now, cfg["engineering_assumptions"])
+    assert checked["status"] == "PASS"
+    assert checked["premium_pct"] == pytest.approx(.006)
+    incomplete = dict(complete)
+    incomplete["breadth"] = {**complete["breadth"], "improving": False}
+    incomplete["fx"] = {**complete["fx"], "currency": "USD"}
+    checked = validate_hk_context(incomplete, quote_value, now, cfg["engineering_assumptions"])
+    assert checked["status"] == "UNKNOWN"
+    assert "HK_BREADTH_NOT_IMPROVING" in checked["missing"]
+    assert "HK_FX_EVIDENCE" in checked["missing"]
 
 
 def test_notification_dedupe_retry_and_shadow(tmp_path):
