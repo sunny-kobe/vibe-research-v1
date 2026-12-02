@@ -20,6 +20,7 @@ from .calendar import CN, coverage, latest_complete_end, phase, previous_trading
 from .daily_trend import evaluate_daily_trend
 from .market import (Quote, complete_bars, eastmoney_bars, eastmoney_quote, final_daily_bar,
                      quote_quality, tencent_bars, tencent_quotes)
+from .hk_sources import fetch_hk_context
 from .review_agenda import scan_archive, sync_local_events
 from .state import connect, drain, encode, queue, read_summary, send
 from .strategy import DEFAULT_CONFIG, evaluate, load_config
@@ -300,9 +301,9 @@ class Monitor:
                 quote_gate = quote is not None and quote.at >= cutoff
                 hk = None
                 if spec.get("hk_evidence_required"):
-                    hk = {"session": phase(evaluated_at, "HK"), "settlement_currency": "CNY",
-                          "underlying_currency": "HKD", "index_code": spec["hk_index"], "index": None, "breadth": None,
-                          "iopv": None, "hkd_cny": None, "fx_policy": "CNY per HKD"}
+                    hk, hk_attempts = fetch_hk_context(
+                        evaluated_at, self.params["quote_max_age_seconds"])
+                    attempts.extend(hk_attempts)
                 stages = evaluate(code, bars or [], quote, "PASS" if quote_gate else "UNKNOWN",
                                   peers, self.config, evaluated_at, self.ledger, hk, prior_bars, self.holdings_view,
                                   self.accounts_snapshot)
