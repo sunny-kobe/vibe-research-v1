@@ -475,6 +475,7 @@ def main():
     parser.add_argument("--accounts-snapshot", default=os.getenv("VIBE_ACCOUNTS_SNAPSHOT"))
     parser.add_argument("--decision-archive", type=Path, default=os.getenv("VIBE_DECISION_ARCHIVE"))
     parser.add_argument("--channel", choices=["off", "lark", "macos"], default=os.getenv("VIBE_NOTIFY_CHANNEL", "off"))
+    parser.add_argument("--strict", action="store_true", help="health exits nonzero unless health_status is PASS")
     args = parser.parse_args()
     cfg = load_config(args.config)
     if args.action == "health":
@@ -484,6 +485,8 @@ def main():
         health.update(health_snapshot(report, datetime.now(timezone.utc),
                                       cfg["engineering_assumptions"]["health_max_age_seconds"]))
         print(encode(health))
+        if args.strict and health["health_status"] != "PASS":
+            raise SystemExit(1)
         return
     if args.action == "notify-test":
         if args.channel == "off":

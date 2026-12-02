@@ -4,6 +4,8 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from subprocess import CompletedProcess
+import subprocess
+import sys
 from unittest.mock import patch
 
 import pandas as pd
@@ -146,6 +148,14 @@ def test_health_snapshot_distinguishes_missing_stale_and_degraded_reports():
     assert health_snapshot(degraded, now, 180)["health_status"] == "DEGRADED"
     calendar_unknown = {"at": now.isoformat(), "status": "CALENDAR_NOT_VERIFIED", "data_health": "NOT_CHECKED"}
     assert health_snapshot(calendar_unknown, now, 180)["health_status"] == "UNKNOWN"
+
+
+def test_health_strict_mode_returns_nonzero_for_missing_report(tmp_path):
+    result = subprocess.run([sys.executable, "-m", "v1_2.monitor", "health", "--strict",
+                             "--db", str(tmp_path / "missing.sqlite3")],
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 1
+    assert json.loads(result.stdout)["health_status"] == "UNKNOWN"
 
 
 def test_quote_quality_separates_quote_age_from_vendor_delay():
