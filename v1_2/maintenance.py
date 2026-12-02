@@ -77,13 +77,15 @@ def prune_database(source, cutoff, archive):
     if source == archive:
         raise ValueError("archive must be different from source")
     cutoff_iso = _cutoff(cutoff)
-    copy_database(source, archive)
     deleted = {}
     terminal = ("ACCEPTED", "SUPPRESSED", "EXPIRED", "FAILED", "RESTORED_HELD")
     with closing(sqlite3.connect(source)) as db:
         verify(db)
         db.execute("BEGIN IMMEDIATE")
         try:
+            # Hold the writer lock across the snapshot and deletion so no
+            # worker round can land between the archived state and the prune.
+            copy_database(source, archive)
             old_rounds = "SELECT id FROM rounds WHERE datetime(at) < datetime(?)"
             deleted["attempts"] = db.execute(
                 f"DELETE FROM attempts WHERE round_id IN ({old_rounds})", (cutoff_iso,)

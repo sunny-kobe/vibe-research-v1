@@ -107,3 +107,26 @@ def test_prune_archives_and_preserves_pending_and_active_records(tmp_path):
         assert db.execute("SELECT notification_id FROM delivery_attempts").fetchone() == ("pending",)
     with closing(sqlite3.connect(archive)) as db:
         assert db.execute("SELECT count(*) FROM rounds").fetchone() == (2,)
+
+
+def test_prune_archive_is_created_before_deletion_in_same_write_transaction(tmp_path, monkeypatch):
+    source = tmp_path / "monitor.sqlite3"
+    archive = tmp_path / "before-prune.sqlite3"
+    stamp = "2026-11-01T12:00:00+00:00"
+    with closing(connect(source)) as db, db:
+        db.execute("INSERT INTO rounds VALUES ('old-round', ?, '{}')", (stamp,))
+
+    from v1_2 import maintenance
+    observed = {}
+    original = maintenance.copy_database
+
+    def checked_copy(src, dst, **kwargs):
+        observed["source_rounds"] = sqlite3.connect(src).execute("SELECT count(*) FROM rounds").fetchone()[0]
+        return original(src, dst, **kwargs)
+
+    monkeypatch.setattr(maintenance, "copy_database", checked_copy)
+    result = maintenance.prune_database(source, "2026-12-01T00:00:00+00:00", archive)
+    assert result["deleted"]["rounds"] == 1
+    assert observed["source_rounds"] == 1
+    with closing(sqlite3.connect(archive)) as db:
+        assert db.execute("SELECT count(*) FROM rounds").fetchone() == (1,)
