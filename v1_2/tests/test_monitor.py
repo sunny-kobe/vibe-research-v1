@@ -70,6 +70,17 @@ def test_six_batches_do_not_depend_on_future_and_ma_uses_prior_close():
     assert result["trades"][0]["date"] == days[200].date().isoformat()
 
 
+def test_prefunded_deploys_cash_on_six_preplanned_batches():
+    days = pd.date_range("2026-01-02", periods=101, freq="B")
+    frame = ledger_frame(days, [10] * len(days))
+    result = simulate_cash_flow_model(frame, "prefunded", 600, market="US")
+    expected_days = days[[0, 20, 40, 60, 80, 100]]
+    assert [trade["date"] for trade in result["trades"]] == [day.date().isoformat() for day in expected_days]
+    assert [trade["quantity"] for trade in result["trades"]] == [10] * 6
+    assert result["cash_flows"] == [{"date": days[0].date().isoformat(), "amount": -600},
+                                    {"date": days[-1].date().isoformat(), "amount": 600}]
+
+
 def test_snapshot_association_and_wrong_date():
     common = {"symbol": "sz159915", "market": "CN", "source": "tencent", "period": "2026-12-01", "raw_ref": "fresh"}
     fields = {"price": 2.4, "amount": 23000, "change_pct": 1.01, "quote_time": "20261201100201"}

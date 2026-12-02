@@ -306,7 +306,7 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
         if model in {"buy_hold", "monthly_external", "six_batches"}:
             pending += contribution
         elif model == "prefunded":
-            pending -= deploy.get(day, 0.0)
+            pending += -deploy.get(day, 0.0)
         else:
             desired = trend.loc[stamp]
             if not pd.isna(desired):
