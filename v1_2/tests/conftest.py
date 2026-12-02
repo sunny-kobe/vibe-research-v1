@@ -11,6 +11,8 @@ import pytest
 @pytest.fixture
 def upstream_api(tmp_path):
     if not os.getenv("VIBE_TEST_UPSTREAM_HOME"):
+        if os.getenv("CI", "").lower() == "true":
+            pytest.fail("CI requires VIBE_TEST_UPSTREAM_HOME for upstream integration tests")
         pytest.skip("requires installed upstream Node application")
     upstream = Path(os.environ["VIBE_TEST_UPSTREAM_HOME"]).resolve()
     data_root = tmp_path / "upstream"

@@ -203,6 +203,7 @@
 - 审计发现 GitHub Actions 虽然 checkout 了固定上游，却没有安装 `Vibe-Research/orchestrator` 的 npm 依赖，也没有设置 `VIBE_TEST_UPSTREAM_HOME`。账户、研究和成交后复盘的三个上游集成测试因此可能被 pytest 跳过，CI 绿色结果覆盖不足。
 - 工作流现在安装 Node 22.18 和上游 lockfile 依赖，并把固定 checkout 路径传给完整 pytest 命令。本地用相同环境重跑上游集成测试，19 项通过。
 - 后续顺序复核发现 npm 缓存路径在 `setup-node` 前尚未存在。现在先 checkout 固定上游，再执行 `setup-node`，确保 `orchestrator/package-lock.json` 可被缓存动作读取。
+- 上游 fixture 在 CI 环境缺少 `VIBE_TEST_UPSTREAM_HOME` 时现在直接失败，本地无该变量仍允许显式跳过。这样工作流配置回退或遗漏时不会产生假绿色结果。
 
 ### 2026-12-02 成交跨决定排重迭代
 
