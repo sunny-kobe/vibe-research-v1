@@ -60,14 +60,76 @@ def copy_database(source, target, *, restore=False):
         temporary.unlink(missing_ok=True)
 
 
+def _cutoff(value):
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        parsed = datetime.fromisoformat(value)
+    if parsed.utcoffset() is None:
+        raise ValueError("retention cutoff must include timezone")
+    return parsed.astimezone(timezone.utc).isoformat()
+
+
+def prune_database(source, cutoff, archive):
+    """Archive a verified journal, then remove only safe historical rows."""
+    source = Path(source).resolve(strict=True)
+    archive = Path(archive).absolute()
+    if source == archive:
+        raise ValueError("archive must be different from source")
+    cutoff_iso = _cutoff(cutoff)
+    copy_database(source, archive)
+    deleted = {}
+    terminal = ("ACCEPTED", "SUPPRESSED", "EXPIRED", "FAILED", "RESTORED_HELD")
+    with closing(sqlite3.connect(source)) as db:
+        verify(db)
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            old_rounds = "SELECT id FROM rounds WHERE datetime(at) < datetime(?)"
+            deleted["attempts"] = db.execute(
+                f"DELETE FROM attempts WHERE round_id IN ({old_rounds})", (cutoff_iso,)
+            ).rowcount
+            deleted["rounds"] = db.execute(
+                "DELETE FROM rounds WHERE datetime(at) < datetime(?)", (cutoff_iso,)
+            ).rowcount
+            deleted["evaluations"] = db.execute(
+                "DELETE FROM evaluations WHERE datetime(bar_end) < datetime(?)", (cutoff_iso,)
+            ).rowcount
+            deleted["events"] = db.execute(
+                "DELETE FROM events WHERE closed_at IS NOT NULL AND datetime(closed_at) < datetime(?)",
+                (cutoff_iso,),
+            ).rowcount
+            deleted["delivery_attempts"] = db.execute(
+                """DELETE FROM delivery_attempts
+                   WHERE datetime(at) < datetime(?)
+                     AND notification_id NOT IN (
+                         SELECT id FROM outbox WHERE state='PENDING'
+                     )""",
+                (cutoff_iso,),
+            ).rowcount
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        verify(db)
+    return {"status": "VERIFIED", "operation": "prune", "archive": str(archive),
+            "cutoff": cutoff_iso, "deleted": deleted, "outbox_states_protected": [*terminal, "PENDING"]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("backup", "restore"))
+    parser.add_argument("operation", choices=("backup", "restore", "prune"))
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--before", type=str, help="timezone-aware cutoff for prune")
     args = parser.parse_args()
     try:
-        print(encode(copy_database(args.source, args.destination, restore=args.operation == "restore")))
+        if args.operation == "prune":
+            if not args.before:
+                parser.error("prune requires --before")
+            result = prune_database(args.source, args.before, args.destination)
+        else:
+            result = copy_database(args.source, args.destination, restore=args.operation == "restore")
+        print(encode(result))
     except (OSError, ValueError, sqlite3.Error) as exc:
         parser.exit(1, f"{args.operation} failed: {exc}\n")
 

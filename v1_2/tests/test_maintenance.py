@@ -7,7 +7,7 @@ import stat
 import pytest
 
 from v1_2.calendar import coverage, previous_trading_day, sessions
-from v1_2.maintenance import copy_database
+from v1_2.maintenance import copy_database, prune_database
 from v1_2.state import connect, drain, queue
 
 
@@ -66,3 +66,44 @@ def test_backup_rejects_other_database_without_creating_destination(tmp_path):
     with pytest.raises(ValueError, match="monitor schema"):
         copy_database(source, tmp_path / "backup.sqlite3")
     assert not (tmp_path / "backup.sqlite3").exists()
+
+
+def test_prune_archives_and_preserves_pending_and_active_records(tmp_path):
+    source = tmp_path / "monitor.sqlite3"
+    archive = tmp_path / "before-prune.sqlite3"
+    old = "2026-11-01T12:00:00+00:00"
+    new = "2026-12-01T12:00:00+00:00"
+    with closing(connect(source)) as db, db:
+        db.execute("INSERT INTO rounds VALUES ('old-round', ?, '{}')", (old,))
+        db.execute("INSERT INTO rounds VALUES ('new-round', ?, '{}')", (new,))
+        db.execute("INSERT INTO attempts (round_id,scope,source,at,status,reason,raw) VALUES (?,?,?,?,?,?,?)",
+                   ("old-round", "quote", "synthetic", old, "PASS", None, "old-raw"))
+        db.execute("INSERT INTO attempts (round_id,scope,source,at,status,reason,raw) VALUES (?,?,?,?,?,?,?)",
+                   ("new-round", "quote", "synthetic", new, "PASS", None, "new-raw"))
+        db.execute("INSERT INTO evaluations VALUES ('159915', ?, 'cfg-old', '{}')", (old,))
+        db.execute("INSERT INTO evaluations VALUES ('159915', ?, 'cfg-new', '{}')", (new,))
+        db.execute("INSERT INTO events VALUES ('active', '159915', 'S1-A', 'cfg', ?, 'TRIGGER', NULL, NULL)", (old,))
+        db.execute("INSERT INTO events VALUES ('closed', '159915', 'S1-B', 'cfg', ?, 'TRIGGER', ?, 'INVALIDATED')",
+                   (old, old))
+        queue(db, "pending", "pending", "SIGNAL", old)
+        queue(db, "accepted", "accepted", "SIGNAL", old)
+        db.execute("UPDATE outbox SET state='ACCEPTED' WHERE id='accepted'")
+        db.execute("INSERT INTO delivery_attempts (notification_id,at,state,detail) VALUES ('accepted',?,'ACCEPTED',NULL)", (old,))
+        db.execute("INSERT INTO delivery_attempts (notification_id,at,state,detail) VALUES ('pending',?,'FAILED',NULL)", (old,))
+
+    result = prune_database(source, datetime(2026, 12, 1, tzinfo=timezone.utc), archive)
+    assert result["status"] == "VERIFIED"
+    assert result["archive"] == str(archive)
+    assert result["deleted"]["rounds"] == 1
+    assert result["deleted"]["attempts"] == 1
+    assert result["deleted"]["evaluations"] == 1
+    assert result["deleted"]["events"] == 1
+
+    with closing(connect(source)) as db:
+        assert db.execute("SELECT id FROM rounds ORDER BY id").fetchall() == [("new-round",)]
+        assert db.execute("SELECT id FROM events ORDER BY id").fetchall() == [("active",)]
+        assert db.execute("SELECT id,state FROM outbox ORDER BY id").fetchall() == [
+            ("accepted", "ACCEPTED"), ("pending", "PENDING")]
+        assert db.execute("SELECT notification_id FROM delivery_attempts").fetchone() == ("pending",)
+    with closing(sqlite3.connect(archive)) as db:
+        assert db.execute("SELECT count(*) FROM rounds").fetchone() == (2,)
