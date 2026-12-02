@@ -144,6 +144,8 @@ def test_health_snapshot_distinguishes_missing_stale_and_degraded_reports():
     assert health_snapshot(lunch, now, 180)["health_status"] == "PASS"
     degraded = {"at": now.isoformat(), "status": "DEGRADED", "data_health": "DEGRADED"}
     assert health_snapshot(degraded, now, 180)["health_status"] == "DEGRADED"
+    calendar_unknown = {"at": now.isoformat(), "status": "CALENDAR_NOT_VERIFIED", "data_health": "NOT_CHECKED"}
+    assert health_snapshot(calendar_unknown, now, 180)["health_status"] == "UNKNOWN"
 
 
 def test_quote_quality_separates_quote_age_from_vendor_delay():

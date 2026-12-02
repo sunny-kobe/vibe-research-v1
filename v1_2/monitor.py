@@ -52,6 +52,8 @@ def health_snapshot(report, now, max_age_seconds):
                 "heartbeat_max_age_seconds": max_age_seconds}
     if age < 0 or age > max_age_seconds:
         status = "STALE"
+    elif report.get("status") == "CALENDAR_NOT_VERIFIED":
+        status = "UNKNOWN"
     elif report.get("status") == "DEGRADED" or report.get("data_health") == "DEGRADED":
         status = "DEGRADED"
     else:

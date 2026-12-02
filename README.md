@@ -54,7 +54,7 @@ python -m v1_2.dashboard
 python -m v1_2.replay --start 2026-11-30 --end 2026-12-01
 ```
 
-Dashboard 仅监听本机回环地址并提供指定报告。Worker 自行运行，健康检查可通过 `python -m v1_2.monitor health` 从 SQLite 只读取得。健康检查返回 `PASS`、`DEGRADED`、`STALE` 或 `UNKNOWN`，其中 `STALE` 表示最近心跳超过配置的 180 秒阈值。A 股日历已核验至 2026 年末，港股日历已核验至 2027 年末。Worker 在当前已核验日历只剩 31 天时提示续期。
+Dashboard 仅监听本机回环地址并提供指定报告。Worker 自行运行，健康检查可通过 `python -m v1_2.monitor health` 从 SQLite 只读取得。健康检查返回 `PASS`、`DEGRADED`、`STALE` 或 `UNKNOWN`，其中 `STALE` 表示最近心跳超过配置的 180 秒阈值，`UNKNOWN` 也覆盖交易日历未核验。A 股日历已核验至 2026 年末，港股日历已核验至 2027 年末。Worker 在当前已核验日历只剩 31 天时提示续期。
 
 ### 回测的交易日参考价
 
