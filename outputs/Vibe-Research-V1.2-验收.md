@@ -73,6 +73,7 @@ ETF 价格档位、涨跌幅及除权参考使用交易所规则口径。撮合�
 - 上游注册表已确认可复用 `tx_quotes_batch`、`global_quote_ref` 和 `fx_rates`，但没有完整 IOPV 与 HSIDI 成分参与度端点，因此未将部分来源拼接为正式港股信号证据。
 - 上游端点真实响应已核验。`tx_quotes_batch` 返回恒生指数 22663.35、恒生科技 3540.35，`fx_rates` 返回 HKD/CNY 0.8497，`global_quote_ref` 返回 2026-12-02 参考交易日和 `post_close` 阶段。原始响应保存在本地忽略目录，未提交仓库。520500 仍缺 IOPV 与 HSIDI 成分参与度。
 - 新增官方 HSIDI 和腾讯 HKD/CNY 适配器。真实收盘调用中 HKD/CNY 0.8497 通过，HSIDI 因实时年龄超过 90 秒被拒绝，适配器未使用过期指数。完整回归通过 140 项，520500 仍保持 `UNKNOWN`。
+- 上交所规格核对确认 IOPV 是独立 ETF 行情字段，公告不发布时该字段无意义。当前公开端点未提供 520500 IOPV，正式信号保持 `UNKNOWN`。[上交所市场数据交换规格](https://www.sse.com.cn/services/tradingtech/development/c/10822594/files/2096257019bf484f9b9935fa73f94721.pdf#page=63)
 - 修复 `prefunded` 六批建仓的现金流符号错误。一次性预存现金后，实际部署按第 1、21、41、61、81、101 根交易日进行，134 项全量回归通过。
 - 回测账本新增每日 `capital_exposure`、最大暴露和观察日平均暴露。预存资金的闲置现金进入组合总值计算，135 项全量回归通过。
 - CI 门禁已补齐上游 Node 依赖安装和 `VIBE_TEST_UPSTREAM_HOME` 环境变量，避免账户、研究和成交后复盘集成测试被静默跳过。本地相同环境下 19 项上游集成测试通过，GitHub Actions 尚未远程执行。
