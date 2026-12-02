@@ -326,3 +326,47 @@ def test_closing_auction_does_not_count_as_live_outage(tmp_path, monkeypatch):
     assert result["quote_health"] == "NOT_CHECKED"
     assert result["strategy_readiness"] == "NOT_EVALUATED"
     assert result["attempts"] == []
+
+
+@pytest.mark.parametrize(("hour", "minute", "second", "phase_after"),
+                         [(11, 29, 58, "LUNCH"), (14, 56, 58, "CLOSING_AUCTION")])
+def test_retry_finishing_after_boundary_does_not_report_false_outage(tmp_path, monkeypatch, hour, minute, second, phase_after):
+    now = datetime(2026, 12, 1, hour, minute, second, tzinfo=CN)
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr("v1_2.monitor.datetime", Frozen)
+    cfg = load_config()
+    cfg["mode"] = "enabled"
+    cfg["universe"] = {"159915": cfg["universe"]["159915"]}
+    service = Monitor(cfg, tmp_path / "journal.db", tmp_path / "unused.json", tmp_path / "latest.json")
+    with closing(connect(service.db_path)) as db, db:
+        db.execute("INSERT INTO rounds VALUES (?,?,?)", ("previous", now.isoformat(),
+                    json.dumps({"data_health": "PASS", "latest_valid_quote_at": now.isoformat()})))
+
+    def accepted(symbols, *_):
+        return {symbol: {"quote": replace(quote(now), symbol=symbol),
+                         "quality": {"quote_time": now.isoformat()}, "source": "synthetic"}
+                for symbol in symbols}
+
+    def slow_bars(*_):
+        nonlocal now
+        now += timedelta(seconds=5)
+        rows = example_bars("S1-A")
+        return (rows, rows), "synthetic"
+
+    monkeypatch.setattr(service, "quotes", accepted)
+    monkeypatch.setattr(service, "bars", slow_bars)
+    report = service.acquire(False)
+    assert report["status"] == phase_after
+    assert report["phase_transition"] == {"from": "IN_SESSION", "to": phase_after}
+    assert report["quote_health"] == "NOT_CHECKED"
+    assert report["minute_health"] == "NOT_CHECKED"
+    assert report["data_health"] == "PASS"
+    assert service.completed_windows == {}
+    assert report["results"]["159915"]["stages"]["S1-A"]["status"] == "UNKNOWN"
+    with closing(connect(service.db_path)) as db:
+        assert db.execute("SELECT count(*) FROM outbox").fetchone() == (0,)

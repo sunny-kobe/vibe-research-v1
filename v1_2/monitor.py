@@ -30,6 +30,16 @@ REPORT = ROOT / "outputs" / "v1_2" / "latest.json"
 LOG = logging.getLogger("vibe-monitor")
 
 
+def market_state(now):
+    try:
+        current = phase(now)
+    except ValueError:
+        return "CALENDAR_NOT_VERIFIED"
+    if current == "IN_SESSION" and now.astimezone(CN).time() >= time(14, 57):
+        return "CLOSING_AUCTION"
+    return current
+
+
 class Monitor:
     def __init__(self, config, db_path, ledger, report, holdings_view=None, accounts_snapshot=None,
                  decision_archive=None):
@@ -153,14 +163,8 @@ class Monitor:
         now = datetime.now(timezone.utc)
         with closing(connect(self.db_path)) as db:
             previous = read_summary(self.db_path)
-            try:
-                status = phase(now)
-            except ValueError:
-                status = "CALENDAR_NOT_VERIFIED"
-            local = now.astimezone(CN)
-            day = local.date()
-            if status == "IN_SESSION" and local.time() >= time(14, 57):
-                status = "CLOSING_AUCTION"
+            status = market_state(now)
+            day = now.astimezone(CN).date()
             postclose = status == "CLOSED" and bool(sessions(day))
             # Recheck the close when daily confirmation was incomplete.
             check_close = postclose and (end or previous.get("session_date") != str(day)
@@ -216,6 +220,22 @@ class Monitor:
                             attempts.extend(local_attempts)
 
             stamp = datetime.now(timezone.utc)
+            final_day = stamp.astimezone(CN).date()
+            final_phase = market_state(stamp)
+            transition = None
+            if final_phase != status or final_day != day:
+                transition = {"from": status, "to": final_phase}
+                status = final_phase
+                if final_day != day:
+                    daily = {}
+                    day = final_day
+                # Keep raw attempts for audit but stop using evidence acquired
+                # under a prior phase. The following round restarts acquisition.
+                quotes = {}
+                check_close = False
+                cutoff = None
+                intraday = {}
+                completed_windows = {}
             if status == "IN_SESSION":
                 for key, packet in list(quotes.items()):
                     valid = quote_quality(packet["quote"], key, stamp, self.params["quote_max_age_seconds"],
@@ -240,7 +260,7 @@ class Monitor:
                     record["stages"] = self.unknown(status)
                     continue
                 if not cutoff:
-                    record["stages"] = self.unknown("COMPLETE_BAR_REQUIRED")
+                    record["stages"] = self.unknown("MARKET_PHASE_CHANGED" if transition else "COMPLETE_BAR_REQUIRED")
                     continue
                 bar_end = cutoff.isoformat()
                 bar_pair, source, source_round = intraday[key]
@@ -276,7 +296,7 @@ class Monitor:
                 valid_times.append(previous["latest_valid_quote_at"])
             last_valid = max(valid_times, default=None)
             quote_health = "NOT_CHECKED"
-            if status == "IN_SESSION" or check_close:
+            if not transition and (status == "IN_SESSION" or check_close):
                 quote_health = "PASS" if all(key in quotes for key in symbols) else "DEGRADED"
             minute_health = "NOT_CHECKED"
             strategy_readiness = "NOT_EVALUATED"
@@ -287,7 +307,8 @@ class Monitor:
             data_health = previous.get("data_health", "NOT_CHECKED")
             if quote_health != "NOT_CHECKED":
                 data_health = "DEGRADED" if "DEGRADED" in {quote_health, minute_health} else "PASS"
-            monitor_status = "DEGRADED" if status == "IN_SESSION" and data_health == "DEGRADED" else status
+            monitor_status = ("DEGRADED" if status == "IN_SESSION" and not transition and data_health == "DEGRADED"
+                              else status)
             old_health = previous.get("data_health")
             if status == "IN_SESSION" and old_health in {"PASS", "DEGRADED"} and old_health != data_health:
                 level = "DATA_RECOVERED" if data_health == "PASS" else "DATA_DEGRADED"
@@ -301,7 +322,7 @@ class Monitor:
                       "config": self.config, "at": stamp.isoformat(), "status": monitor_status,
                       "session_date": str(day), "latest_valid_quote_at": last_valid, "results": results,
                       "data_health": data_health, "quote_health": quote_health, "minute_health": minute_health,
-                      "strategy_readiness": strategy_readiness,
+                      "strategy_readiness": strategy_readiness, "phase_transition": transition,
                       "calendar": {market: coverage(day, market) for market in ("CN", "HK")},
                       "daily": daily, "daily_confirmed": len(daily) == len(candidates), "daily_trend": daily_trend,
                       "attempts": [{k: v for k, v in item.items() if k != "raw"} for item in attempts]}
