@@ -14,7 +14,7 @@ from v1_1.etf_backtest import build_cash_flow_schedule, simulate_cash_flow_model
 from v1_1.s1_s4_shadow import evaluate_daily_frame
 from v1_2.calendar import CN, completed_daily, latest_complete_end, phase
 from v1_2.market import Bar, Quote, complete_bars, final_daily_bar, quote_quality
-from v1_2.monitor import Monitor
+from v1_2.monitor import Monitor, health_snapshot
 from v1_2.state import connect, drain, queue
 from v1_2.strategy import evaluate, load_config, structures
 
@@ -110,6 +110,17 @@ def test_freshness_is_contextual_and_trading_date_required():
     old = replace(q, at=q.at - timedelta(days=1))
     assert "WRONG_TRADING_DATE" in quote_quality(old, q.symbol, now, 90)["errors"]
     assert quote_quality(replace(q, at=now - timedelta(seconds=30)), q.symbol, now, 90)["status"] == "PASS"
+
+
+def test_health_snapshot_distinguishes_missing_stale_and_degraded_reports():
+    now = datetime(2026, 12, 1, 10, 30, tzinfo=CN)
+    assert health_snapshot({}, now, 180)["health_status"] == "UNKNOWN"
+    stale = {"at": (now - timedelta(seconds=181)).isoformat(), "status": "LUNCH"}
+    assert health_snapshot(stale, now, 180)["health_status"] == "STALE"
+    lunch = {"at": now.isoformat(), "status": "LUNCH", "data_health": "PASS"}
+    assert health_snapshot(lunch, now, 180)["health_status"] == "PASS"
+    degraded = {"at": now.isoformat(), "status": "DEGRADED", "data_health": "DEGRADED"}
+    assert health_snapshot(degraded, now, 180)["health_status"] == "DEGRADED"
 
 
 def test_quote_quality_separates_quote_age_from_vendor_delay():

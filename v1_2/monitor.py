@@ -40,6 +40,26 @@ def market_state(now):
     return current
 
 
+def health_snapshot(report, now, max_age_seconds):
+    if not report:
+        return {"health_status": "UNKNOWN", "heartbeat_age_seconds": None,
+                "heartbeat_max_age_seconds": max_age_seconds}
+    try:
+        observed = datetime.fromisoformat(report["at"])
+        age = (now - observed).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        return {"health_status": "UNKNOWN", "heartbeat_age_seconds": None,
+                "heartbeat_max_age_seconds": max_age_seconds}
+    if age < 0 or age > max_age_seconds:
+        status = "STALE"
+    elif report.get("status") == "DEGRADED" or report.get("data_health") == "DEGRADED":
+        status = "DEGRADED"
+    else:
+        status = "PASS"
+    return {"health_status": status, "heartbeat_age_seconds": age,
+            "heartbeat_max_age_seconds": max_age_seconds}
+
+
 class Monitor:
     def __init__(self, config, db_path, ledger, report, holdings_view=None, accounts_snapshot=None,
                  decision_archive=None):
@@ -328,6 +348,7 @@ class Monitor:
                       "data_health": data_health, "quote_health": quote_health, "minute_health": minute_health,
                       "strategy_readiness": strategy_readiness, "phase_transition": transition,
                       "calendar": {market: coverage(day, market) for market in ("CN", "HK")},
+                      "heartbeat_max_age_seconds": self.params["health_max_age_seconds"],
                       "daily": daily, "daily_confirmed": len(daily) == len(candidates), "daily_trend": daily_trend,
                       "attempts": [{k: v for k, v in item.items() if k != "raw"} for item in attempts]}
             if self.decision_archive is not None:
@@ -452,12 +473,13 @@ def main():
     parser.add_argument("--decision-archive", type=Path, default=os.getenv("VIBE_DECISION_ARCHIVE"))
     parser.add_argument("--channel", choices=["off", "lark", "macos"], default=os.getenv("VIBE_NOTIFY_CHANNEL", "off"))
     args = parser.parse_args()
+    cfg = load_config(args.config)
     if args.action == "health":
         report = read_summary(args.db)
         health = {key: report.get(key) for key in ("run_id", "at", "status", "mode", "latest_valid_quote_at", "calendar", "decision_reviews",
                    "quote_health", "minute_health", "strategy_readiness")}
-        if report:
-            health["heartbeat_age_seconds"] = (datetime.now(timezone.utc) - datetime.fromisoformat(report["at"])).total_seconds()
+        health.update(health_snapshot(report, datetime.now(timezone.utc),
+                                      cfg["engineering_assumptions"]["health_max_age_seconds"]))
         print(encode(health))
         return
     if args.action == "notify-test":
@@ -476,7 +498,6 @@ def main():
             raise SystemExit(1)
         return
 
-    cfg = load_config(args.config)
     if cfg["mode"] == "enabled" and args.channel != "lark":
         parser.error("enabled mode requires a configured idempotent Lark channel")
     monitor = Monitor(cfg, args.db, args.ledger, args.report, args.holdings_view, args.accounts_snapshot,

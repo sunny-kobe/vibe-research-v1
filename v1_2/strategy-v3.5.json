@@ -45,6 +45,7 @@
     "max_spread_pct": 0.005,
     "min_amount_cny": 5000000,
     "hk_max_premium_pct": 0.02,
+    "health_max_age_seconds": 180,
     "ledger_max_age_seconds": 86400
   }
 }

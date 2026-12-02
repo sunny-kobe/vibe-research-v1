@@ -114,7 +114,8 @@ async function monitoring() {
       (reviews.invalid ? ' · 归档未核验 ' + esc(reviews.invalid) : '')
     : '决定复查归档不可用';
   const age = (Date.now() - Date.parse(report.at)) / 1000;
-  const healthy = Number.isFinite(age) && age >= 0 && age <= 180;
+  const maxAge = Number(report.heartbeat_max_age_seconds || 180);
+  const healthy = Number.isFinite(age) && age >= 0 && age <= maxAge;
   const trend = Object.entries(report.daily_trend || {});
   render('monitor', '<p>状态 ' + esc(healthy ? report.status : 'STALE') +
     ' · 行情时间 ' + esc(report.latest_valid_quote_at) + ' · 运行 ' + esc(report.run_id) +
