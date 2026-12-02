@@ -329,6 +329,23 @@ python -m v1_2.valuation .local/valuation-plan.json --research "$snapshot" > .lo
 - 正常化 EPS、PE 估值、DCF 及反向 DCF 各自保留输入口径。DCF 按 5 年显式股东现金流和终值计算，反求前 5 年增长率的范围为 −99% 至 200%。当没有明确 FCFE 假设时，已披露历史 FCF 仍可查看，DCF 保持待核验。
 - 3／5／10 年场景按中途年度分红和期末退出价值计算 IRR，使用 365 天等间隔。VOO／QQQM 基准用同币种、用户指定总回报假设及买入持有权重。场景计算暂未纳入税费和汇率变化。永久损失压力以 Bear 第 5 年退出价为基础，在盈利永久折损情形下重算退出价。
 
+### 估值归档与决定版本
+
+普通估值命令可生成即时报告。需要留证时，用 `valuation_archive capture` 保存原始计划、可选的发行人财报输入、完整估值结果和研究快照指纹。原文件改动后，归档仍使用当时的输入。
+
+```sh
+python -m v1_2.valuation_archive capture .local/valuation-plan.json --research "$snapshot"
+# 将路径替换为 capture 返回的 snapshot_file。
+valuation_snapshot=".local/valuation/valuation-fingerprint.json"
+python -m v1_2.valuation_archive verify "$valuation_snapshot" --research-archive .local/research
+python -m v1_2.decision record .local/manual-decision.json --review .local/review.json --research-snapshot "$snapshot" --valuation-snapshot "$valuation_snapshot"
+# 将路径替换为 record 返回的 revision_file。
+revision=".local/decisions/decision-revision.json"
+python -m v1_2.decision verify "$revision" --research-archive .local/research --valuation-archive .local/valuation
+```
+
+如需带上发行人财报，将估值时用的 `--reported-financials` 同样传给 `capture`。决定绑定要求标的匹配、已归档于决定之前，并在该版本显式引用原研究快照。绑定和回读校验都会用原始输入重算，保留原来的审核状态。新版假设可以重新归档，旧版不会被替换。当前代码无法复现的模型版本会显式报错，原归档仍可留存。
+
 ```sh
 python -m playwright install chromium
 python -m pytest -q v1_1/tests v1_2/tests

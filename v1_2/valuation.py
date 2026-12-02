@@ -14,6 +14,7 @@ from .state import encode
 
 ONE = Decimal(1)
 ZERO = Decimal(0)
+MODEL_VERSION = "equity-valuation-1"
 DCF_YEARS = 5
 HORIZONS = (3, 5, 10)
 CASES = ("bear", "base", "bull")
@@ -242,7 +243,7 @@ def value_company(snapshot, plan, *, financials=None, now=None):
     grid_growth = amount(plan["scenarios"]["base"]["fcfe_growth"]) if base_fcfe is not None else ZERO
     multiples = [case["pe_fair_value_per_share"] for case in cases.values()]
     dcfs = [case["dcf"]["value_per_share"] for case in cases.values() if case["dcf"]["value_per_share"] is not None]
-    return {"version": 1, "model_version": "equity-valuation-1", "status": "ASSUMPTION_SCENARIOS",
+    return {"version": 1, "model_version": MODEL_VERSION, "status": "ASSUMPTION_SCENARIOS",
             "symbol": plan["symbol"], "currency": currency, "valuation_at": at.isoformat(),
             "observed": {"quote": quote, "ttm_basic_eps": ttm, "quote_evidence": price,
                          "earnings_period_end": quarters[-1]["period"].split("..")[1],
@@ -261,6 +262,16 @@ def value_company(snapshot, plan, *, financials=None, now=None):
             }}
 
 
+def report_from_sources(plan_raw, snapshot, metadata, financial_raw=None, *, now=None):
+    financials = read_object(financial_raw) if financial_raw is not None else None
+    report = value_company(snapshot, read_object(plan_raw), financials=financials, now=now)
+    report["provenance"] = {
+        "research": metadata, "plan_sha256": sha256(plan_raw).hexdigest(),
+        "reported_financials_sha256": sha256(financial_raw).hexdigest() if financial_raw is not None else None,
+    }
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", type=Path)
@@ -271,12 +282,7 @@ def main():
         raw = args.plan.read_bytes()
         snapshot, metadata = read_snapshot(args.research)
         financial_raw = args.reported_financials.read_bytes() if args.reported_financials else None
-        report = value_company(snapshot, read_object(raw),
-                               financials=read_object(financial_raw) if financial_raw else None)
-        report["provenance"] = {"research": metadata, "plan_sha256": sha256(raw).hexdigest(),
-                                "reported_financials_sha256": sha256(financial_raw).hexdigest()
-                                if financial_raw else None}
-        print(encode(report))
+        print(encode(report_from_sources(raw, snapshot, metadata, financial_raw)))
     except (OSError, TypeError, KeyError, ValueError, AttributeError, DecimalException, OverflowError) as exc:
         detail = str(exc)
         reason = detail if re.fullmatch(r"[A-Z][A-Z0-9_]{2,80}", detail) else type(exc).__name__
