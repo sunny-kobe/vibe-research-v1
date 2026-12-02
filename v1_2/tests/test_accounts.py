@@ -63,6 +63,18 @@ def test_scoped_cny_values_derive_from_reconciled_positions(book):
     assert "synthetic" not in str(evidence)
 
 
+@pytest.mark.parametrize("section,key", [("accounts", "hk"), ("marks", "VOO"), ("fx_cny_per_unit", "USD")])
+def test_snapshot_requires_one_common_evidence_time(book, section, key):
+    snap, view, root = book
+    snap[section][key]["as_of"] = (NOW + timedelta(seconds=1)).isoformat()
+    snap_path, view_path = root / "account.json", root / "view.json"
+    write(snap_path, snap)
+    evidence, values = value_snapshot(snap_path, view_path, write(view_path, view), SCOPE, "order", POSITIONS,
+                                      NOW - timedelta(hours=24), NOW + timedelta(seconds=1))
+    assert values is None
+    assert evidence["reason"] == "ACCOUNT_SNAPSHOT_TIME_MISMATCH"
+
+
 @pytest.mark.parametrize(("alter", "reason"), [
     (lambda snap: snap["accounts"].pop("savings"), "ACCOUNT_COVERAGE_MISMATCH"),
     (lambda snap: snap["accounts"]["order"]["cash"].clear(), "FUNDING_ACCOUNT_CNY_CASH_MISSING"),

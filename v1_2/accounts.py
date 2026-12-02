@@ -119,8 +119,18 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
         reported_positions = {}
         account_times = {}
         usable_cny = None
+        snapshot_time = None
+
+        def require_common_time(observed):
+            nonlocal snapshot_time
+            if snapshot_time is None:
+                snapshot_time = observed
+            elif observed != snapshot_time:
+                raise AccountEvidenceError("ACCOUNT_SNAPSHOT_TIME_MISMATCH")
+            return observed
+
         for account, record in snap["accounts"].items():
-            account_times[account] = evidence_time(record, start, end)
+            account_times[account] = require_common_time(evidence_time(record, start, end))
             if historical_checkpoint and account_times[account] != end:
                 raise AccountEvidenceError("ACCOUNT_CHECKPOINT_TIME_MISMATCH")
             if not isinstance(record["cash"], dict) or not isinstance(record["positions"], dict):
@@ -164,7 +174,7 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
             mark = snap["marks"].get(symbol)
             if mark is None:
                 raise AccountEvidenceError("ACCOUNT_MARK_MISSING")
-            observed_mark_at = evidence_time(mark, start, end)
+            observed_mark_at = require_common_time(evidence_time(mark, start, end))
             price, currency = amount(mark["price"]), currency_of(symbol)
             if price <= 0 or mark["currency"] != currency:
                 raise ValueError("invalid security mark")
@@ -183,7 +193,7 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
             quote = snap["fx_cny_per_unit"].get(currency)
             if quote is None:
                 raise AccountEvidenceError("ACCOUNT_FX_MISSING")
-            evidence_time(quote, start, end)
+            require_common_time(evidence_time(quote, start, end))
             rate = amount(quote["rate"])
             if rate <= 0:
                 raise ValueError("invalid FX rate")
@@ -205,7 +215,8 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
             )
         if proposed_symbol:
             values["proposed_mark_cny"] = quotes[proposed_symbol][0]
-        return {"status": "RECONCILED", "snapshot_sha256": fingerprint, "account_count": len(scope)}, values
+        return {"status": "RECONCILED", "snapshot_sha256": fingerprint, "account_count": len(scope),
+                "as_of": snapshot_time.isoformat()}, values
     except AccountEvidenceError as exc:
         return {"status": "UNRECONCILED", "reason": str(exc)}, None
     except (OSError, KeyError, TypeError, ValueError, AttributeError, DecimalException, OverflowError):

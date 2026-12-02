@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from v1_2.accounts import AccountEvidenceError
 from v1_2.decision import build_review, record_decision
 from v1_2.retrospective import review_execution
 from v1_2.tests.test_decision import build_inputs, dump
@@ -235,6 +236,5 @@ def test_mark_available_at_checkpoint_but_before_fill_cannot_value_new_lot(case)
     ledger = json.loads((closing / "ledger.json").read_text())
     ledger["account_snapshot_sha256"] = dump(closing, "snapshot.json", snap)
     dump(closing, "ledger.json", ledger)
-    report = run(case)
-    assert report["execution"]["status"] == "PARTIAL"
-    assert report["attribution"]["reason"] == "CLOSING_MARK_PREDATES_LAST_FILL"
+    with pytest.raises(AccountEvidenceError, match="ACCOUNT_SNAPSHOT_TIME_MISMATCH"):
+        run(case)

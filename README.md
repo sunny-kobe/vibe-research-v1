@@ -116,15 +116,15 @@ python -m v1_2.accounts .local/accounts.json .local/holdings-snapshot.json .loca
     }
   },
   "marks": {
-    "VOO": {"as_of": "2026-12-01T09:59:00+08:00", "source_ref": "price-reference", "currency": "USD", "price": "400"}
+  "VOO": {"as_of": "2026-12-01T10:00:00+08:00", "source_ref": "price-reference", "currency": "USD", "price": "400"}
   },
   "fx_cny_per_unit": {
-    "USD": {"as_of": "2026-12-01T09:59:00+08:00", "source_ref": "fx-reference", "rate": "7"}
+    "USD": {"as_of": "2026-12-01T10:00:00+08:00", "source_ref": "fx-reference", "rate": "7"}
   }
 }
 ```
 
-支持 CNY、HKD、USD。现金总额与证券市值按汇率折为人民币并计算净值。权益上限暂按证券市值全额计入，资金预留只用指定券商的 CNY 可用现金。快照只覆盖已确认的纯现金与无杠杆多头证券，尚未覆盖负债、现金流对账或收益归因。
+支持 CNY、HKD、USD。账户、证券估值和汇率记录必须共享同一个带时区的 `as_of` 截点，来源可以不同，截点不能混用。现金总额与证券市值按汇率折为人民币并计算净值。权益上限暂按证券市值全额计入，资金预留只用指定券商的 CNY 可用现金。快照只覆盖已确认的纯现金与无杠杆多头证券，尚未覆盖负债、现金流对账或收益归因。
 
 复核后将 `holdings_sha256` 与 `snapshot_sha256` 分别写入台账的 `upstream_holdings_sha256` 和 `account_snapshot_sha256`。正式模式要求两份已绑定的证据都新鲜、匹配。账户范围、持仓、行情、汇率缺失或过期时，资金审核保持待核验。资金审核输出只记录证据状态和指纹。
 
