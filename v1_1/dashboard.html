@@ -27,6 +27,8 @@
     .asset-totals div { min-width: 105px; }
     .asset-totals dt { color: #aab4ba; font-size: 13px; }
     .asset-totals dd { margin: 0; font-size: 18px; font-variant-numeric: tabular-nums; }
+    .asset-risk { margin-top: 16px; }
+    .asset-risk a { color: #b8d5ff; }
     .table-scroll { overflow-x: auto; }
     .table-scroll td { white-space: nowrap; }
   </style>
@@ -143,7 +145,44 @@ async function renderPortfolio() {
     '<p>对账时点 ' + esc(portfolio.as_of.replace('T', ' ')) +
     ' · 币种估值占比 ' + esc(currencies.join(' / ')) + '</p>' +
     '<div class="table-scroll" role="region" aria-label="账户资产" tabindex="0">' +
-    table(['账户', '类型', '总资产', '现金', '证券'], accounts) + '</div>');
+    table(['账户', '类型', '总资产', '现金', '证券'], accounts) + '</div>' +
+    renderPortfolioRisk(portfolio.risk));
+}
+function renderPortfolioRisk(risk) {
+  const wrap = content => '<details class="asset-risk"><summary>持仓风险</summary>' + content + '</details>';
+  if (!risk || risk.status === 'UNAVAILABLE') return wrap('<p>持仓风险暂不可用</p>');
+  const weight = value => value == null ? '—' : pct(Number(value));
+  const top = values => Object.entries(values || {}).sort((a, b) => Number(b[1]) - Number(a[1])).slice(0, 5);
+  const list = values => values.map(([name, value]) => name + ' ' + weight(value)).join(' · ') || '—';
+  const issuers = rows(risk.issuers).map(issuer =>
+    [issuer.name, weight(issuer.direct_weight), weight(issuer.indirect_weight), weight(issuer.total_weight)]);
+  const holdings = Object.entries(risk.funds || {});
+  const statuses = { AVAILABLE: '有披露', DISCLOSURE_MISSING: '缺少披露',
+    DISCLOSURE_INVALID: '披露无法校验', STALE: '披露过期', NOT_YET_PUBLISHED: '估值时点尚未发布' };
+  const sourceLinks = holdings.filter(([, fund]) =>
+    /^https:\/\/(?:www\.sec\.gov|static\.cninfo\.com\.cn|www\.sse\.com\.cn)\//.test(fund.source || ''))
+    .map(([symbol, fund]) => '<a href="' + esc(fund.source) + '" rel="noreferrer" target="_blank">' +
+      esc(symbol) + '</a>');
+  const overlaps = rows(risk.overlap).map(pair =>
+    [pair.funds.join(' / '), weight(pair.known_overlap), rows(pair.as_of).join(' / ') || '—']);
+  return wrap('<p>已识别发行人 ' + esc(weight(risk.identified_equity_weight)) +
+    ' · 未归属 ' + esc(weight(risk.unallocated_weight)) + ' · 现金 ' + esc(weight(risk.cash_weight)) +
+    ' · 覆盖' + (risk.status === 'PASS' ? '完整' : '有限') + '</p>' +
+    '<p>直接持有标的 ' + esc(list(top(risk.security_weights))) + '</p>' +
+    '<p>已识别行业 ' + esc(list(top(risk.sector_weights))) + ' · 未分类权重 ' +
+    esc(weight(risk.sector_unclassified_weight)) + '</p>' +
+    '<p>已识别投资归属国 ' + esc(list(top(risk.issuer_country_weights))) + ' · 未分类权重 ' +
+    esc(weight(risk.issuer_country_unclassified_weight)) + '</p>' +
+    (issuers.length ? '<div class="table-scroll">' +
+      table(['发行人', '直接', '间接', '合计'], issuers) + '</div>' : '') +
+    (holdings.length ? '<div class="table-scroll">' +
+      table(['基金', '披露状态', '持仓日期', '披露日期', '基金内已识别权重'],
+        holdings.map(([symbol, fund]) =>
+          [symbol, statuses[fund.status], fund.as_of, fund.published, weight(fund.identified_weight)])) +
+      '</div>' : '') +
+    (overlaps.length ? '<div class="table-scroll">' +
+      table(['基金组合', '已披露重叠下限', '持仓日期'], overlaps) + '</div>' : '') +
+    (sourceLinks.length ? '<p>披露来源 ' + sourceLinks.join(' · ') + '</p>' : ''));
 }
 async function research() {
   const pointer = await get('../outputs/v1_1/latest.json');

@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 
 from .accounts import AccountEvidenceError, read_checkpoint, unique_object
 from .calendar import CN
+from .exposure import CASH, disclosure_report, normalize_weights
 from .market_overview import market_overview
 from .monitor import health_snapshot
 from .performance import PerformanceEvidenceError, load_report
@@ -67,7 +68,28 @@ def portfolio_performance(manifest, at, nav, evidence, now):
             "linked_modified_dietz": report["linked_modified_dietz"], "today_gain_cny": daily}
 
 
-def portfolio_summary(path, now, *, performance_manifest=None):
+def portfolio_risk(values, at, disclosures):
+    try:
+        if disclosures is not None and not disclosures.is_dir():
+            return {"status": "UNAVAILABLE"}
+        positions = dict(values["positions_cny"])
+        if values["cash_cny"]:
+            positions[CASH] = values["cash_cny"]
+        report = disclosure_report(normalize_weights(positions), at.astimezone(CN).date(), disclosures)
+    except (OSError, ValueError, TypeError, KeyError, DecimalException):
+        return {"status": "UNAVAILABLE"}
+    summary = {key: report[key] for key in (
+        "status", "as_of", "cash_weight", "identified_equity_weight", "unallocated_weight",
+        "security_weights", "sector_weights", "sector_unclassified_weight",
+        "issuer_country_weights", "issuer_country_unclassified_weight", "funds", "overlap",
+    )}
+    summary["issuers"] = report["issuers"][:5]
+    for symbol in report["source_errors"].keys() & summary["funds"].keys():
+        summary["funds"][symbol]["status"] = "DISCLOSURE_INVALID"
+    return summary
+
+
+def portfolio_summary(path, now, *, performance_manifest=None, disclosures=None):
     if path is None:
         return {"status": "NOT_CONFIGURED"}
     try:
@@ -86,7 +108,8 @@ def portfolio_summary(path, now, *, performance_manifest=None):
             "nav_cny": nav, "cash_cny": values["cash_cny"], "securities_cny": values["securities_cny"],
             "cash_weight": values["cash_cny"] / nav,
             "accounts": accounts, "currency_values_cny": values["by_currency"],
-            "performance": portfolio_performance(performance_manifest, at, nav, evidence, now)}
+            "performance": portfolio_performance(performance_manifest, at, nav, evidence, now),
+            "risk": portfolio_risk(values, at, disclosures)}
 
 
 def monitor_status(report):
@@ -266,6 +289,7 @@ class Dashboard(BaseHTTPRequestHandler):
             self.json_response(portfolio_summary(
                 self.server.portfolio_checkpoint, datetime.now(timezone.utc),
                 performance_manifest=self.server.performance_manifest,
+                disclosures=self.server.portfolio_disclosures,
             ))
             return
         if path in API_PATHS:
@@ -291,18 +315,22 @@ class Dashboard(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def server(port, root=ROOT, monitor_db=None, *, portfolio_checkpoint=None, performance_manifest=None):
+def server(port, root=ROOT, monitor_db=None, *, portfolio_checkpoint=None, performance_manifest=None,
+           portfolio_disclosures=None):
     http = ThreadingHTTPServer(("127.0.0.1", port), Dashboard)
     http.report_root = root.resolve()
     http.monitor_db = Path(monitor_db or os.getenv("VIBE_MONITOR_DB", ROOT / "work" / "v1_2" / "monitor.sqlite3")).resolve()
     http.portfolio_checkpoint = portfolio_checkpoint
     http.performance_manifest = performance_manifest
+    http.portfolio_disclosures = portfolio_disclosures
     return http
 
 
 if __name__ == "__main__":
     checkpoint = os.getenv("VIBE_DASHBOARD_ACCOUNT_CHECKPOINT")
     history = os.getenv("VIBE_DASHBOARD_PERFORMANCE_MANIFEST")
+    disclosures = os.getenv("VIBE_DASHBOARD_FUND_DISCLOSURES")
     with server(5932, portfolio_checkpoint=Path(checkpoint).expanduser() if checkpoint else None,
-                performance_manifest=Path(history).expanduser() if history else None) as http:
+                performance_manifest=Path(history).expanduser() if history else None,
+                portfolio_disclosures=Path(disclosures).expanduser() if disclosures else None) as http:
         http.serve_forever()

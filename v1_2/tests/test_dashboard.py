@@ -20,9 +20,9 @@ from v1_2.dashboard import ROOT, portfolio_summary, server
 
 
 @contextmanager
-def browser_page(root, *, portfolio_checkpoint=None, performance_manifest=None):
+def browser_page(root, *, portfolio_checkpoint=None, performance_manifest=None, portfolio_disclosures=None):
     with server(0, root, portfolio_checkpoint=portfolio_checkpoint,
-                performance_manifest=performance_manifest) as http:
+                performance_manifest=performance_manifest, portfolio_disclosures=portfolio_disclosures) as http:
         thread = Thread(target=http.serve_forever, daemon=True)
         thread.start()
         try:
@@ -131,6 +131,8 @@ def test_dashboard_chromium_and_missing_fields(tmp_path, monkeypatch):
 
 
 def test_dashboard_portfolio_requires_local_request_and_shows_reconciled_totals(tmp_path, monkeypatch):
+    from v1_2.tests.test_exposure import form
+
     monkeypatch.setattr("v1_2.dashboard.market_overview", lambda: {"indices": []})
     html = tmp_path / "v1_1/dashboard.html"
     html.parent.mkdir()
@@ -138,7 +140,10 @@ def test_dashboard_portfolio_requires_local_request_and_shows_reconciled_totals(
     # The isolated dashboard expects its regular research and monitor routes.
     dump(tmp_path / "outputs/v1_1/latest.json", {})
     dump(tmp_path / "outputs/v1_2/latest.json", {})
-    observed = datetime.now(CN)
+    observed = datetime(2026, 12, 5, 2, tzinfo=CN)
+    monkeypatch.setattr("v1_2.dashboard.datetime", type("DashboardClock", (datetime,), {
+        "now": staticmethod(lambda tz: observed.astimezone(tz)),
+    }))
     midnight = observed.replace(hour=0, minute=0, second=0, microsecond=0)
     opening_at = midnight.isoformat()
     prior_trade = (midnight - timedelta(days=1)).isoformat()
@@ -187,7 +192,12 @@ def test_dashboard_portfolio_requires_local_request_and_shows_reconciled_totals(
                     "checkpoints": [{"at": opening_at, "holdings_view": view.name,
                                      "accounts_snapshot": opening.name, "ledger": opening_ledger.name},
                                     json.loads(point.read_bytes())]})
-    with browser_page(tmp_path, portfolio_checkpoint=point, performance_manifest=manifest) as page:
+    disclosures = tmp_path / "disclosures"
+    disclosures.mkdir()
+    filing = disclosures / "VOO.txt"
+    filing.write_bytes(form())
+    with browser_page(tmp_path, portfolio_checkpoint=point, performance_manifest=manifest,
+                      portfolio_disclosures=disclosures) as page:
         portfolio = page.locator("#portfolio")
         assert "9,300.00" in portfolio.inner_text()
         assert "39.78%" in portfolio.inner_text()
@@ -197,6 +207,21 @@ def test_dashboard_portfolio_requires_local_request_and_shows_reconciled_totals(
         for label in ("今日收益", "累计收益"):
             assert "280.00" in portfolio.locator("div").filter(has=page.get_by_text(label, exact=True)).inner_text()
         assert "3.29%" in portfolio.inner_text()
+        portfolio.get_by_text("持仓风险", exact=True).click()
+        risk = portfolio.locator(".asset-risk")
+        assert "已识别发行人 39.14%" in risk.inner_text()
+        assert "未归属 21.08%" in risk.inner_text()
+        assert "2026-11-27" in risk.inner_text()
+        assert risk.get_by_role("link", name="VOO", exact=True).get_attribute("href").startswith("https://www.sec.gov/")
+        assert "39.14%" in risk.get_by_role("row").filter(has_text="Alphabet Inc").inner_text()
+
+        filing.write_bytes(b"malformed filing")
+        page.reload()
+        portfolio.get_by_text("持仓风险", exact=True).click()
+        assert "披露无法校验" in risk.inner_text()
+        assert "未归属 60.22%" in risk.inner_text()
+        assert "9,300.00" in portfolio.inner_text()
+        filing.write_bytes(form())
         previous_day = portfolio_summary(point, observed + timedelta(days=1), performance_manifest=manifest)
         assert previous_day["performance"]["gain_cny"] == 280
         assert previous_day["performance"]["today_gain_cny"] is None
