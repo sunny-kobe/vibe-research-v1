@@ -69,8 +69,10 @@ Worker 会在每轮开始和完成时重新计算交易时段。若报价或分�
 ./scripts/vibe audit
 ./scripts/vibe dashboard
 # 随后浏览 http://127.0.0.1:5932/
-./scripts/vibe replay --start 2026-11-30 --end 2026-12-01
+./scripts/vibe replay --start 2026-11-30 --end 2026-12-01 --hk-breadth
 ```
+
+`--hk-breadth` 用腾讯历史分钟快照重建恒生创新药指数的参与度。对每个共同开市的 5 分钟时点，使用前一整分钟的价格和前一港股交易日的官方成分及收盘价。每段开市首个样本只计涨跌分布，之后比较相邻时点的上涨成分数。缺少任一成分快照或昨收核验失败时，该时点显示 `UNKNOWN`。原始响应和报告存放于 `--out`，腾讯接口只返回近期交易日。真实盘口、历史 IOPV 和资金审核仍需独立证据。
 
 Dashboard 仅监听本机回环地址并提供指定报告。Worker 自行运行，健康检查可通过 `python -m v1_2.monitor health` 从 SQLite 只读取得。健康检查返回 `PASS`、`DEGRADED`、`STALE` 或 `UNKNOWN`，其中 `STALE` 表示最近心跳超过配置的 180 秒阈值，`UNKNOWN` 也覆盖交易日历未核验。自动监察可加 `--strict`，此时只有 `PASS` 返回零退出码。A 股日历已核验至 2026 年末，港股日历已核验至 2027 年末。Worker 在当前已核验日历只剩 31 天时提示续期。
 

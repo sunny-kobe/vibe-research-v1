@@ -7,6 +7,7 @@ import hashlib
 from pathlib import Path
 
 from .calendar import CN, previous_trading_day
+from .hk_participation_replay import replay_hk_participation
 from .market import complete_bars, eastmoney_bars, tencent_bars
 from .state import encode
 from .strategy import load_config, pressure_above, round_tick, same_slot_volume, structures, trade_math
@@ -68,6 +69,7 @@ def main():
     parser.add_argument("--start", type=date.fromisoformat, default=date(2026, 11, 30))
     parser.add_argument("--end", type=date.fromisoformat, default=date(2026, 12, 1))
     parser.add_argument("--out", type=Path, default=Path("work/v1_2/replay"))
+    parser.add_argument("--hk-breadth", action="store_true", help="reconstruct HSIDI from public minute snapshots")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True, mode=0o700)
     cfg = load_config()
@@ -79,6 +81,16 @@ def main():
            "risk_proxy_note": "completed bar close as proxy; no executable quote",
            "unavailable": ["historical participation", "executable quote/book", "user ledger"],
            "results": results}
+    if args.hk_breadth:
+        pay["unavailable"] = ["historical participation for other instruments", "published intraday IOPV",
+                              "executable quote/book", "user ledger"]
+        pay["hk_participation"] = replay_hk_participation((args.start, args.end), args.out)
+        for result in results:
+            if result["symbol"] == "520500":
+                for day, record in result.get("days", {}).items():
+                    windows = pay["hk_participation"][day].get("windows", {})
+                    for candidate in record["candidates"]:
+                        candidate["hk_minute_participation"] = windows.get(candidate["through"], {"status": "UNKNOWN"})
     (args.out / "summary.json").write_text(encode(pay) + "\n", encoding="utf-8")
 
 

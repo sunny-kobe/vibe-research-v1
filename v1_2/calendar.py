@@ -88,8 +88,8 @@ def latest_complete_end(now: datetime, delay: int = 8) -> datetime | None:
     return None
 
 
-def previous_trading_day(day: date) -> date:
+def previous_trading_day(day: date, market: str = "CN") -> date:
     cursor = day - timedelta(days=1)
-    while not sessions(cursor):
+    while not sessions(cursor, market):
         cursor -= timedelta(days=1)
     return cursor
