@@ -113,6 +113,17 @@ VIBE_DASHBOARD_PERFORMANCE_MANIFEST=.local/history/manifest.json ./scripts/vibe 
 
 ### 机会与观察池
 
+可用 BaoStock 的历史市盈率生成沪深普通股观察线索。命令使用最近完整交易日的正 PE TTM，与该公司此前的正 PE TTM 样本比较。样本至少为 252 个有效交易日，排除当日、停牌日和非正值。百分位计算统计低于或等于当前 PE 的样本占比。
+
+```sh
+VIBE_RESEARCH_PYTHON="$PWD/work/upstream-python/bin/python" \
+  ./scripts/vibe v1_2.opportunity_screen .local/valuation-watch.json 601899 600519 \
+  --max-percentile 20 --evidence-root work/valuation-watch
+VIBE_DASHBOARD_OPPORTUNITIES=.local/valuation-watch.json ./scripts/vibe dashboard
+```
+
+请按实际研究范围指定标的和阈值。示例中的 20 指 20% 分位。输出新观察池，保留日期、有效样本数和原始数据指纹。缺数据的标的保留「数据不足」，观察池记录附带后续财报核验任务。
+
 用现有上游工作台的自选生成本地观察池。导入保留标的、创建时间、备注和原记录编号。每条导入项起始分类为数据不足，优先级为 3。命令只在指定文件尚未存在时生成观察池。
 
 ```sh

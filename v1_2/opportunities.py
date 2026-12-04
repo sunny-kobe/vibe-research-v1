@@ -116,6 +116,11 @@ def import_watch(token_file, port, destination, now):
         }, now))
     if len({item["symbol"] for item in items}) != len(items):
         raise ValueError("DUPLICATE_WATCH_SYMBOLS")
+    write_pool(destination, items)
+    return len(items)
+
+
+def write_pool(destination, items):
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with NamedTemporaryFile(dir=destination.parent, prefix=".opportunities-", delete=False) as file:
         pending = Path(file.name)
@@ -125,7 +130,6 @@ def import_watch(token_file, port, destination, now):
             os.link(pending, destination)
         finally:
             pending.unlink(missing_ok=True)
-    return len(items)
 
 
 def main():
