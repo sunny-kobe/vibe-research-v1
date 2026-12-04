@@ -652,7 +652,7 @@ def main():
         for symbol in announcement_symbols:
             disclosure_market(symbol)
     except ValueError:
-        parser.error("--announcement-symbol requires a Shanghai or Shenzhen stock code")
+        parser.error("--announcement-symbol requires a supported Shanghai or Shenzhen security code")
     if args.action == "health":
         report = read_summary(args.db)
         health = {key: report.get(key) for key in ("run_id", "at", "status", "mode", "latest_valid_quote_at", "calendar", "decision_reviews",

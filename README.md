@@ -252,7 +252,9 @@ python -m v1_2.maintenance prune work/v1_2/monitor.sqlite3 \
 
 ### 公告监控
 
-使用 `./scripts/vibe monitor run --announcement-symbol 601899 --announcement-symbol 300750` 查询多只沪深股票。也可通过 `VIBE_ANNOUNCEMENT_SYMBOL=601899,300750` 设置。Worker 每轮最多查询一个到期标的，各标的独立保存每小时查验结果。首次成功读取建立基线，后续按原记录 ID 去重。沪市数据使用来源分类，深市分类依据标题规则。原始响应按证券代码保存在 SQLite 同目录的 `announcement-sources`。Dashboard 显示各标的最近五项及查验状态。Shadow 中保留本地记录，正式提醒依照现有启用流程。
+使用 `./scripts/vibe monitor run --announcement-symbol 563360 --announcement-symbol 159915 --announcement-symbol 520500 --announcement-symbol 601899` 查询三只核心 ETF 和紫金矿业。也可通过 `VIBE_ANNOUNCEMENT_SYMBOL=563360,159915,520500,601899` 设置。已实测的股票包括 601899 和 300750。基金使用对应交易所的基金公告栏目。股票沿用现有上游公告接口。沪市使用来源分类，深市依据标题规则。
+
+Worker 每轮最多查询一个到期标的，各标的独立保存每小时查验结果。首次成功读取近期公告的第一页并建立基线，后续按原记录 ID 去重。原始响应按证券代码保存在 SQLite 同目录的 `announcement-sources`。Dashboard 从报告显示各标的最近五项及查验状态。Shadow 中保留本地记录，正式提醒依照现有启用流程。
 
 ## 配置、台账与测试通知
 

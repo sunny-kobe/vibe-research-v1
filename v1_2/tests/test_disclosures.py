@@ -65,3 +65,35 @@ def test_shenzhen_requires_official_attachment_and_exact_security(tmp_path):
     source.write_text(json.dumps(raw))
     with pytest.raises(ValueError, match="DISCLOSURE_ROW_UNVERIFIED"):
         parse_disclosures(result, "300750", now)
+
+
+def test_exchange_fund_feeds_verify_identity_and_attachments():
+    import pytest
+
+    from v1_2.disclosures import disclosure_market, parse_fund_disclosures
+
+    now = datetime(2026, 12, 5, tzinfo=CN)
+    sh = {"sqlId": "COMMON_PL_JJXX_JJGG_NEW_L", "actionErrors": [], "result": [{
+        "SECURITY_CODE": "563360", "SSEDATE": "2026-12-01", "TITLE": "基金关联交易公告",
+        "ORG_BULLETIN_TYPE_DESC": "重大关联交易事项",
+        "URL": "/disclosure/fund/announcement/c/new/2026-12-01/563360_20261201_08HX.pdf",
+    }]}
+    sz = {"data": [{
+        "secCode": ["159915"], "attachFormat": "PDF", "publishTime": "2026-10-27 00:00:00",
+        "title": "创业板ETF易方达2026年第3季度报告",
+        "attachPath": "/disc/disk03/finalpage/2026-10-27/389cd524-d1e2-44e7-b44e-74a961aa94d1.PDF",
+    }]}
+    assert [disclosure_market(code) for code in ("563360", "159915", "520500")] == ["SH", "SZ", "SH"]
+    sh_record, = parse_fund_disclosures(json.dumps(sh).encode(), "563360", now)
+    sz_record, = parse_fund_disclosures(json.dumps(sz).encode(), "159915", now)
+    assert (sh_record["classification"], sh_record["classification_basis"]) == ("WATCH_ITEM", "SOURCE_CATEGORY")
+    assert (sz_record["classification"], sz_record["classification_basis"]) == ("REPORT", "TITLE_RULE")
+    with pytest.raises(ValueError, match="DISCLOSURE_ROW_UNVERIFIED"):
+        parse_fund_disclosures(json.dumps(sh).encode(), "520500", now)
+    sh["result"][0]["URL"] = "https://www.sse.com.cn" + sh["result"][0]["URL"]
+    sz["data"][0]["secCode"] = "8159915"
+    for payload, symbol in ((sh, "563360"), (sz, "159915")):
+        with pytest.raises(ValueError, match="DISCLOSURE_ROW_UNVERIFIED"):
+            parse_fund_disclosures(json.dumps(payload).encode(), symbol, now)
+    with pytest.raises(ValueError, match="DISCLOSURE_ROW_UNVERIFIED"):
+        parse_fund_disclosures(json.dumps({"data": []}).encode(), "159915", now)
