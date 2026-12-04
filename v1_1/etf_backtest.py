@@ -273,14 +273,35 @@ def trading_rules(market, instrument_type, symbol=None):
     raise ValueError("unverified market and instrument type")
 
 
+def us_distribution_adjusted_close(close, distributions):
+    """Forward-normalize the signal series at each declared ex-date."""
+    sessions = {stamp.date(): stamp for stamp in close.index}
+    first, last = close.index[0].date(), close.index[-1].date()
+    cash_by_day = {}
+    for event in distributions:
+        if first < event.ex_date <= last:
+            if event.ex_date not in sessions:
+                raise ValueError("DISTRIBUTION_EX_BAR_MISSING")
+            cash_by_day[event.ex_date] = cash_by_day.get(event.ex_date, 0.0) + event.cash_per_share
+    previous_close = close.shift(1)
+    factors = pd.Series(1.0, index=close.index)
+    for day, cash in cash_by_day.items():
+        stamp = sessions[day]
+        reference = float(previous_close.at[stamp])
+        if not math.isfinite(reference) or not 0 < cash < reference:
+            raise ValueError("INVALID_DISTRIBUTION_SIGNAL_REFERENCE")
+        factors.at[stamp] = reference / (reference - cash)
+    if not cash_by_day:
+        return None
+    return close * factors.cumprod()
+
+
 def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
                              instrument_type="etf", symbol=None, start=None, distributions=(),
                              rules_override=None, slippage_ticks=0):
     full = df.sort_index()
     if full.empty or full.index.has_duplicates or not math.isfinite(cash_rate) or cash_rate <= -1:
         raise ValueError("invalid price series or cash rate")
-    ma = full.get("technical_close", full["close"]).rolling(200, min_periods=200).mean()
-    trend = (full.get("technical_close", full["close"]) > ma).where(ma.notna()).shift(1)
     rows = full.loc[str(start):] if start is not None else full
     schedule = build_cash_flow_schedule(rows.index, model, amount)
     if not schedule:
@@ -296,13 +317,29 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
         raise ValueError("slippage price is not finite") from exc
     if not math.isfinite(slippage):
         raise ValueError("slippage price is not finite")
-    if model == "ma200" and pd.isna(trend.loc[rows.index[0]]):
-        return {"model": model, "status": "NOT_VERIFIED", "reason": "MA200_WARMUP_MISSING"}
     distributions = tuple(distributions)
     if distributions and (market not in {"CN", "US"} or instrument_type != "etf"):
         raise ValueError("CASH_DISTRIBUTIONS_REQUIRE_CN_OR_US_ETF")
     currency = "USD" if market == "US" else "CNY"
     distributions_ledger = DistributionLedger(distributions, set(rows.index.date), currency)
+    signal_basis = None
+    if model == "ma200":
+        signal_close = full.get("technical_close", full["close"])
+        if market == "US":
+            adjusted = us_distribution_adjusted_close(full["close"], distributions)
+            if adjusted is not None:
+                signal_close = adjusted
+                signal_basis = "US_DECLARED_CASH_DISTRIBUTION_ADJUSTED_CLOSE"
+            else:
+                signal_basis = ("US_RAW_CLOSE" if signal_close.equals(full["close"])
+                                else "US_PROVIDED_TECHNICAL_CLOSE")
+        else:
+            signal_basis = "CN_TECHNICAL_CLOSE" if "technical_close" in full else "CN_RAW_CLOSE"
+        ma = signal_close.rolling(200, min_periods=200).mean()
+        trend = (signal_close > ma).where(ma.notna()).shift(1)
+        if pd.isna(trend.loc[rows.index[0]]):
+            return {"model": model, "status": "NOT_VERIFIED", "reason": "MA200_WARMUP_MISSING",
+                    "signal_price_basis": signal_basis}
     cash = shares = fees = cash_yield = units = 0.0
     distribution_reserve = 0.0
     equity, trades, blocked = [], [], []
@@ -408,6 +445,8 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
                        "gross_exposure": gross_exposure, "capital_exposure": capital_exposure,
                        "dividend_receivable": distributions_ledger.receivable,
                        "distribution_cash_reserve": distribution_reserve})
+        if model == "ma200":
+            equity[-1]["signal_close"] = float(signal_close.at[stamp])
         last_day = day
     final_value = equity[-1]["value"]
     flows = schedule + [(last_day, final_value)]
@@ -424,7 +463,7 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
             "status": "PARTIAL" if blocked else "PASS", "distribution_cash": distributions_ledger.paid,
             "distribution_currency": currency,
             "distribution_cash_cny": distributions_ledger.paid if currency == "CNY" else None,
-            "distribution_payments": distributions_ledger.payments}
+            "distribution_payments": distributions_ledger.payments, "signal_price_basis": signal_basis}
 
 
 def simulate_cost_sensitivity(df, model, amount, market="US", *, instrument_type="etf",
@@ -631,11 +670,12 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
         "status": status, "reason": ledger.get("reason") or ("未核验历史实际参考价，无法撮合" if metrics is None else None),
         "metrics": metrics, "ledger": ledger, "provenance": asdict(loader.provenance[code]), "metadata": metadata,
         "cost_sensitivity": cost_sensitivity,
-        "run_card": {"engine_version": "V1.2-ledger-3", "code_commit": _git_commit(), "data_hash": metadata["data_hash"],
+        "run_card": {"engine_version": "V1.2-ledger-4", "code_commit": _git_commit(), "data_hash": metadata["data_hash"],
                      "evaluation_data_hash": _hash_frame(df),
                      "first_simulated_bar": ledger.get("equity", [{}])[0].get("date"),
                      "last_simulated_bar": ledger.get("equity", [{}])[-1].get("date"),
                      "start": start, "end": end, "amount": cash, "model": model,
+                     "signal_price_basis": ledger.get("signal_price_basis"),
                      "costs": asdict(trading_rules(market, "etf", symbol)),
                      "cash_distributions": distribution_source},
         "limitations": ["现金分红仅计入所附分派档案，拆合股、税费及分红再投资待核验", "佣金为示例费率",
@@ -695,7 +735,7 @@ def run_ma200_holdout(symbol, start, holdout_start, end, cash, out_root, *, load
     return {"symbol": symbol, "model": "FIXED_MA200", "capital_per_window": cash,
             "windows": windows, "limitations": [
                 "每个窗口重新注资。MA200 使用窗口开始前的 200 日历史预热，策略参数固定。",
-                "各策略投入相同资金，资本暴露分别报告。个别市场信号仍使用价格序列，分派覆盖以档案为准。",
+                "各策略投入相同资金，资本暴露分别报告。信号使用的价格口径见运行卡，分派覆盖以档案为准。",
                 "基金总回报和等风险比较仍待验证。",
                 "后段为事后指定的时间分段。前瞻样本外、滚动验证和完整公司行动仍待完成。",
             ]}

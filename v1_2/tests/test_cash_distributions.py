@@ -137,3 +137,39 @@ def test_ma200_keeps_cash_dividends_out_of_automatic_reinvestment():
     ledger = simulate_cash_flow_model(frame, "ma200", 1000, start="2026-04-15", distributions=[distribution])
     assert [trade["side"] for trade in ledger["trades"]] == ["BUY"]
     assert ledger["equity"][-1]["cash"] == pytest.approx(20)
+
+
+def test_us_ma200_adjusts_on_ex_date_and_fills_at_unadjusted_open():
+    from dataclasses import replace
+
+    days = pd.bdate_range(end="2026-04-15", periods=201).append(
+        pd.to_datetime(["2026-04-16", "2026-04-17", "2026-04-20"]))
+    frame = pd.DataFrame({"open": [10] * 201 + [9.95, 9.9, 9.25],
+                          "close": [10] * 199 + [10.1, 10.15, 9.95, 9.4, 9.25]}, index=days)
+    event = CashDistribution(date(2026, 4, 16), date(2026, 4, 16), date(2026, 4, 20),
+                             .2, None, "https://example.org/synthetic", "USD")
+    future = replace(event, ex_date=days[-1].date(), record_date=days[-1].date())
+    ledger = simulate_cash_flow_model(frame, "ma200", 1000, start="2026-04-15", distributions=[event, future])
+    assert [(row["side"], row["date"], row["price"]) for row in ledger["trades"]] == [
+        ("BUY", "2026-04-15", 10), ("SELL", "2026-04-20", 9.25),
+    ]
+    assert ledger["equity"][1]["signal_close"] == pytest.approx(10.15)
+    assert ledger["equity"][1]["close"] == 9.95
+    assert ledger["final_value"] == pytest.approx(965)
+    prefix = simulate_cash_flow_model(frame.iloc[:-1], "ma200", 1000,
+                                      start="2026-04-15", distributions=[event, future])
+    assert prefix["equity"] == ledger["equity"][:-1]
+
+
+def test_us_ma200_rejects_unusable_distribution_in_warmup():
+    days = pd.bdate_range(end="2026-04-15", periods=202)
+    frame = pd.DataFrame({"open": 10.0, "close": 10.0}, index=days)
+    ex_date = days[5].date()
+    valid = CashDistribution(ex_date, ex_date, days[8].date(), .2, None,
+                             "https://example.org/synthetic", "USD")
+    with pytest.raises(ValueError, match="DISTRIBUTION_EX_BAR_MISSING"):
+        simulate_cash_flow_model(frame.drop(days[5]), "ma200", 1000, start="2026-04-15",
+                                 distributions=[valid])
+    frame.loc[days[4], "close"] = .1
+    with pytest.raises(ValueError, match="INVALID_DISTRIBUTION_SIGNAL_REFERENCE"):
+        simulate_cash_flow_model(frame, "ma200", 1000, start="2026-04-15", distributions=[valid])
