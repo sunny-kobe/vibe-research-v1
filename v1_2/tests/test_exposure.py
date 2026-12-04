@@ -134,3 +134,21 @@ def test_checkpoint_to_company_exposure_uses_confirmed_marked_values(tmp_path):
     (tmp_path / "accounts.json").write_text("{}")
     with pytest.raises(ValueError, match="ACCOUNT_SNAPSHOT_NOT_CONFIRMED"):
         checkpoint_portfolio(tmp_path / "point.json", now=datetime.fromisoformat(at))
+
+
+def test_reviewed_semiconductor_and_hong_kong_holdings_preserve_nav_and_identity():
+    from v1_2.exposure import disclosure_report
+
+    weights = {"159819": ".25", "512480": ".25", "520500": ".25", "09926.HK": ".25"}
+    report = disclosure_report(weights, DAY)
+    assert report["funds"]["512480"]["identified_weight"] == Decimal(".4630")
+    assert report["funds"]["520500"]["identified_weight"] == Decimal(".6941")
+    a, = [issuer for issuer in report["issuers"] if issuer["issuer"] == "HK:09926"]
+    assert a["direct_weight"] == Decimal(".25")
+    assert a["indirect_weight"] == Decimal(".0273")
+    overlap, = [row for row in report["overlap"] if row["funds"] == ["159819", "512480"]]
+    assert overlap["known_overlap"] == Decimal(".1713")
+    assert overlap["common_issuers"] == 3
+    earlier = disclosure_report(weights, date(2026, 10, 26))
+    assert earlier["funds"]["512480"]["status"] == "NOT_YET_PUBLISHED"
+    assert earlier["funds"]["520500"]["status"] == "NOT_YET_PUBLISHED"

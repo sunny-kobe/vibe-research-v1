@@ -84,9 +84,8 @@ def analyze(weights, funds, as_of, max_age_days, sectors=None):
         elif symbol in fund_status or symbol in KNOWN_FUNDS:
             fund_status.setdefault(symbol, {"status": "DISCLOSURE_MISSING"})
         elif symbol != CASH:
-            identifier = f"CN:{symbol}" if f"CN:{symbol}" in issuer_metadata else (
-                security_to_issuer.get(DIRECT_CUSIPS.get(symbol))
-            )
+            listed = f"HK:{symbol[:-3]}" if symbol.endswith(".HK") else f"CN:{symbol}"
+            identifier = listed if listed in issuer_metadata else security_to_issuer.get(DIRECT_CUSIPS.get(symbol))
             if not identifier:
                 unclassified_positions[symbol] = weight
                 continue

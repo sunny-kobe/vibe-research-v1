@@ -108,11 +108,15 @@ def load_reviewed_holdings():
     catalog = json.loads(CATALOG.read_bytes(), object_pairs_hook=unique_object)
     for symbol, record in catalog["cn_quarterly_top10"].items():
         rows = record["positions"]
-        holdings = tuple(Holding(name, f"CN:{code}", None, amount(weight) / 100, "CN")
+        market = record.get("market", "CN")
+        pattern = {"CN": r"CN:[0-9]{6}", "HK": r"HK:[0-9]{5}"}.get(market)
+        if pattern is None:
+            raise ValueError("INVALID_REVIEWED_FUND_DISCLOSURE")
+        holdings = tuple(Holding(name, f"{market}:{code}", None, amount(weight) / 100, market)
                          for code, (name, weight) in rows.items())
         as_of, filed = date.fromisoformat(record["as_of"]), date.fromisoformat(record["published"])
         if not 1 <= len(holdings) <= 10 or as_of > filed or any(
-            not re.fullmatch(r"CN:[0-9]{6}", row.issuer) or not 0 < row.weight <= 1
+            not re.fullmatch(pattern, row.issuer) or not 0 < row.weight <= 1
             for row in holdings
         ) or sum(row.weight for row in holdings) > 1:
             raise ValueError("INVALID_REVIEWED_FUND_DISCLOSURE")
