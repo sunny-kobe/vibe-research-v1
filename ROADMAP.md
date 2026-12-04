@@ -52,6 +52,9 @@
 - 新增 Dashboard API 回归和实际本地进程 HTTP 核验。完整个人回归为 **138 passed、4 skipped**。真实本地进程返回现有报告的 `STALE` 状态和 7 个标的信号摘要，符合过期报告不伪装健康的规则。CI 需要在提交后复核。
 - 该接口仍不等同于已完成 MCP 适配。账户、研究、决策和授权边界尚未作为独立只读资源开放，继续保留在 M14 的 PARTIAL 状态。
 
+- 同一回环 API 新增 `GET /api/monitor/reviews` 和 `GET /api/reference-risk`。前者只读当前报告中的决策复查计数，后者只读通过指针校验的公开参考风险报告，并以稳定字段返回集中度、波动、回撤、穿透覆盖和缺口。
+- 新接口对缺失报告、错误指针和缺失字段返回 `NOT_CONFIGURED` 或 `UNKNOWN`，不回退到旧路径，也不读取账户台账、私有历史或交易接口。该边界为后续 MCP 适配提供公共只读层，M14 仍为 PARTIAL。
+
 ### 2026-12-05 本地 Worker 启停迭代
 
 - `scripts/vibe` 增加 `start`、`stop` 和 `health`。启动入口使用项目自己的 Python 选择逻辑，默认日志和 PID 位于忽略目录 `work/v1_2/`，支持 `VIBE_MONITOR_PID_FILE` 与 `VIBE_MONITOR_LOG_FILE` 覆盖路径。

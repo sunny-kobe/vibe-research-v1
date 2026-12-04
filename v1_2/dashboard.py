@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 AUDIT_PATH = re.compile(r"/outputs/v1_1/runs/[A-Za-z0-9_-]+/(?:summary\.json|"
                         r"backtests/matrix\.json|shadow/shadow-report\.json|risk/reference-risk\.json)")
 FILES = {"/v1_1/dashboard.html", "/outputs/v1_1/latest.json", "/outputs/v1_2/latest.json"}
-API_PATHS = {"/api/monitor/status", "/api/monitor/signals", "/api/monitor/alerts"}
+API_PATHS = {"/api/monitor/status", "/api/monitor/signals", "/api/monitor/alerts",
+             "/api/monitor/reviews", "/api/reference-risk"}
 
 
 def read_json(path):
@@ -100,12 +101,78 @@ def alert_summary(db_path):
     }
 
 
+def review_summary(report):
+    reviews = report.get("decision_reviews")
+    if not isinstance(reviews, dict):
+        return {"status": "NOT_CONFIGURED", "available": False}
+    return {
+        "status": reviews.get("status", "UNKNOWN"),
+        "available": True,
+        "as_of_date": reviews.get("as_of_date"),
+        "due": reviews.get("due", 0),
+        "overdue": reviews.get("overdue", 0),
+        "upcoming": reviews.get("upcoming", 0),
+        "invalid": reviews.get("invalid", 0),
+    }
+
+
+def public_risk_summary(root):
+    pointer = read_json(root / "outputs" / "v1_1" / "latest.json")
+    if not isinstance(pointer, dict):
+        return {"status": "NOT_CONFIGURED", "available": False}
+    run_id = pointer.get("run_id")
+    if not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", run_id):
+        return {"status": "UNKNOWN", "available": False}
+    prefix = f"runs/{run_id}/"
+    if pointer.get("summary_path") != prefix + "summary.json":
+        return {"status": "UNKNOWN", "available": False}
+    summary = read_json(root / "outputs" / "v1_1" / pointer["summary_path"])
+    risk_spec = summary.get("risk") if isinstance(summary, dict) else None
+    if not isinstance(risk_spec, dict) or risk_spec.get("path") != prefix + "risk/reference-risk.json":
+        return {"status": "UNKNOWN", "available": False}
+    risk = read_json(root / "outputs" / "v1_1" / risk_spec["path"])
+    if not isinstance(risk, dict):
+        return {"status": "UNKNOWN", "available": False}
+    xray = risk.get("risk_xray") if isinstance(risk.get("risk_xray"), dict) else {}
+    inputs = xray.get("inputs") if isinstance(xray.get("inputs"), dict) else {}
+    concentration = xray.get("concentration") if isinstance(xray.get("concentration"), dict) else {}
+    volatility = xray.get("volatility") if isinstance(xray.get("volatility"), dict) else {}
+    drawdown = xray.get("drawdown") if isinstance(xray.get("drawdown"), dict) else {}
+    lookthrough = risk.get("lookthrough") if isinstance(risk.get("lookthrough"), dict) else {}
+    disclosures = lookthrough.get("disclosures") if isinstance(lookthrough.get("disclosures"), dict) else {}
+    overlap = disclosures.get("overlap") if isinstance(disclosures.get("overlap"), list) else []
+    return {
+        "status": risk.get("status", "UNKNOWN"),
+        "available": True,
+        "generated_at": risk.get("generated_at"),
+        "direct_risk_status": risk.get("direct_risk_status", "UNKNOWN"),
+        "gaps": risk.get("gaps") if isinstance(risk.get("gaps"), list) else [],
+        "risk_xray": {
+            "aligned_days": inputs.get("aligned_days"),
+            "hhi": concentration.get("hhi"),
+            "effective_n": concentration.get("effective_n"),
+            "annualized_vol": volatility.get("annualized_vol"),
+            "max_drawdown": drawdown.get("max_drawdown"),
+        },
+        "lookthrough": {
+            "identified_equity_weight": disclosures.get("identified_equity_weight"),
+            "overlap": [{"funds": item.get("funds"), "known_overlap": item.get("known_overlap"),
+                         "as_of": item.get("as_of")}
+                        for item in overlap if isinstance(item, dict)],
+        },
+    }
+
+
 def api_response(path, root, db_path):
     report = monitor_report(root)
     if path == "/api/monitor/status":
         return monitor_status(report)
     if path == "/api/monitor/signals":
         return signal_summary(report)
+    if path == "/api/monitor/reviews":
+        return review_summary(report)
+    if path == "/api/reference-risk":
+        return public_risk_summary(root)
     return alert_summary(db_path)
 
 

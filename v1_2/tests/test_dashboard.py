@@ -116,6 +116,8 @@ def test_read_only_monitor_api(tmp_path):
             status = get_json(http, "/api/monitor/status")
             signals = get_json(http, "/api/monitor/signals")
             alerts = get_json(http, "/api/monitor/alerts")
+            reviews = get_json(http, "/api/monitor/reviews")
+            risk = get_json(http, "/api/reference-risk")
         finally:
             http.shutdown()
             thread.join()
@@ -125,6 +127,43 @@ def test_read_only_monitor_api(tmp_path):
                                     "s1_b": "UNKNOWN", "s2": "NO_SIGNAL", "s3": "UNKNOWN",
                                     "s4": "UNKNOWN"}]
     assert alerts == {"status": "NOT_CONFIGURED", "alerts": []}
+    assert reviews == {"status": "NOT_CONFIGURED", "available": False}
+    assert risk == {"status": "NOT_CONFIGURED", "available": False}
+
+
+def test_read_only_api_exposes_public_risk_and_review_summary(tmp_path):
+    run = tmp_path / "outputs/v1_1/runs/run-1"
+    dump(tmp_path / "outputs/v1_1/latest.json", {
+        "run_id": "run-1", "summary_path": "runs/run-1/summary.json",
+    })
+    dump(run / "summary.json", {"risk": {"path": "runs/run-1/risk/reference-risk.json"}})
+    dump(run / "risk/reference-risk.json", {
+        "status": "PARTIAL", "generated_at": "2026-12-04T00:00:00+00:00",
+        "direct_risk_status": "PASS", "gaps": ["UNCLASSIFIED_WEIGHT"],
+        "risk_xray": {"inputs": {"aligned_days": 90}, "concentration": {"hhi": "0.2", "effective_n": "5"},
+                      "volatility": {"annualized_vol": "0.3"}, "drawdown": {"max_drawdown": "-0.1"}},
+        "lookthrough": {"disclosures": {"identified_equity_weight": "0.8", "overlap": [
+            {"funds": ["VOO", "QQQM"], "known_overlap": "0.5", "as_of": ["2026-08-31", "2026-09-30"]}
+        ]}},
+    })
+    dump(tmp_path / "outputs/v1_2/latest.json", {"decision_reviews": {
+        "status": "PARTIAL", "as_of_date": "2026-12-04", "due": 1, "overdue": 2,
+        "upcoming": 3, "invalid": 4,
+    }})
+    with server(0, tmp_path, tmp_path / "missing.sqlite3") as http:
+        thread = Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        try:
+            reviews = get_json(http, "/api/monitor/reviews")
+            risk = get_json(http, "/api/reference-risk")
+        finally:
+            http.shutdown()
+            thread.join()
+    assert reviews["status"] == "PARTIAL"
+    assert reviews["overdue"] == 2
+    assert risk["status"] == "PARTIAL"
+    assert risk["risk_xray"]["aligned_days"] == 90
+    assert risk["lookthrough"]["overlap"][0]["funds"] == ["VOO", "QQQM"]
 
 
 @pytest.mark.skipif(not os.getenv("VIBE_BROWSER_REAL_REPORTS"), reason="requires local real report files")
