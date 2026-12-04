@@ -92,8 +92,11 @@ def test_reviewed_cn_reports_give_a_lower_bound_without_rescaling():
     assert pair["known_overlap"] == Decimal(".0783")
     assert pair["common_issuers"] == 3
     earlier = disclosure_report({"159915": ".5", "563360": ".5"}, date(2026, 10, 26))
-    assert earlier["funds"]["563360"]["status"] == "NOT_YET_PUBLISHED"
-    assert earlier["overlap"][0]["known_overlap"] is None
+    assert earlier["funds"]["563360"]["scope"] == "SEMIANNUAL_ALL_DISCLOSED_EQUITY"
+    assert earlier["funds"]["563360"]["as_of"] == "2026-06-30"
+    before_filing = disclosure_report({"159915": ".5", "563360": ".5"}, date(2026, 8, 28))
+    assert before_filing["funds"]["563360"]["status"] == "NOT_YET_PUBLISHED"
+    assert before_filing["overlap"][0]["known_overlap"] is None
 
 
 def test_checkpoint_to_company_exposure_uses_confirmed_marked_values(tmp_path):
@@ -157,4 +160,22 @@ def test_reviewed_semiconductor_and_hong_kong_holdings_preserve_nav_and_identity
     assert overlap["common_issuers"] == 3
     earlier = disclosure_report(weights, date(2026, 10, 26))
     assert earlier["funds"]["512480"]["status"] == "NOT_YET_PUBLISHED"
-    assert earlier["funds"]["520500"]["status"] == "NOT_YET_PUBLISHED"
+    assert earlier["funds"]["520500"]["scope"] == "SEMIANNUAL_ALL_DISCLOSED_EQUITY"
+    assert earlier["funds"]["520500"]["as_of"] == "2026-06-30"
+
+
+def test_semiannual_disclosed_stock_values_match_report_totals():
+    from v1_2.fund_disclosures import load_reviewed_holdings
+
+    funds = {fund.symbol: fund for fund in load_reviewed_holdings()
+             if fund.coverage == "SEMIANNUAL_ALL_DISCLOSED_EQUITY"}
+    assert {key: len(value.holdings) for key, value in funds.items()} == {
+        "563360": 541, "159915": 121, "520500": 40,
+    }
+    for symbol, equity, nav in (
+        ("563360", "31417354248.21", "31537227447.56"),
+        ("159915", "46822438405.43", "46867797647.81"),
+        ("520500", "2417767205.22", "2450465317.08"),
+    ):
+        weight = sum(row.weight for row in funds[symbol].holdings)
+        assert abs(weight - Decimal(equity) / Decimal(nav)) < Decimal("1e-24")

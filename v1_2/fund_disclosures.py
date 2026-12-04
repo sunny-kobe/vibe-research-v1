@@ -1,10 +1,12 @@
 """Read point-in-time fund holdings from public disclosures."""
-from collections import Counter
+from collections import Counter, defaultdict
+import csv
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from hashlib import sha256
 import json
+from io import StringIO
 from pathlib import Path
 import re
 from xml.etree import ElementTree
@@ -104,7 +106,7 @@ def parse_nport(symbol, raw):
 
 
 def load_reviewed_holdings():
-    """Read the selected, manually checked quarterly tables, in NAV percent."""
+    """Read reviewed quarterly and semiannual holdings with publication dates."""
     catalog = json.loads(CATALOG.read_bytes(), object_pairs_hook=unique_object)
     for symbol, record in catalog["cn_quarterly_top10"].items():
         rows = record["positions"]
@@ -122,3 +124,35 @@ def load_reviewed_holdings():
             raise ValueError("INVALID_REVIEWED_FUND_DISCLOSURE")
         yield FundHoldings(symbol, as_of, filed, record["source"], record["source_sha256"],
                            "QUARTERLY_TOP10", holdings, {})
+    yield from load_semiannual_holdings(catalog["cn_semiannual_full"])
+
+
+def load_semiannual_holdings(manifest):
+    raw = CATALOG.with_name("fund-holdings-2026h1.csv").read_bytes()
+    if sha256(raw).hexdigest() != manifest["csv_sha256"]:
+        raise ValueError("SEMIANNUAL_HOLDINGS_FINGERPRINT_MISMATCH")
+    reports = manifest["funds"]
+    positions = defaultdict(dict)
+    for row in csv.DictReader(StringIO(raw.decode("utf-8"))):
+        symbol, security = row["fund"], row["security"]
+        market = reports[symbol]["market"]
+        length = {"CN": 6, "HK": 5}[market]
+        value = amount(row["fair_value_cny"])
+        if (not re.fullmatch(rf"[0-9]{{{length}}}", security) or security in positions[symbol]
+                or not row["name"].strip() or value <= 0):
+            raise ValueError("INVALID_SEMIANNUAL_HOLDINGS_ROW")
+        positions[symbol][security] = row["name"], value
+    as_of = date.fromisoformat(manifest["as_of"])
+    for symbol, report in reports.items():
+        market = report["market"]
+        rows = positions[symbol]
+        filed = date.fromisoformat(report["published"])
+        nav = amount(report["nav_cny"])
+        equity = sum(value for _, value in rows.values())
+        if (not rows or len(rows) != report["rows"] or filed < as_of or not 0 < equity <= nav
+                or equity != amount(report["stock_total_cny"])):
+            raise ValueError("SEMIANNUAL_HOLDINGS_TOTAL_MISMATCH")
+        holdings = tuple(Holding(name, f"{market}:{security}", None, value / nav, market)
+                         for security, (name, value) in rows.items())
+        yield FundHoldings(symbol, as_of, filed, report["source"], report["source_sha256"],
+                           "SEMIANNUAL_ALL_DISCLOSED_EQUITY", holdings, {})

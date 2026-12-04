@@ -111,6 +111,39 @@
       }
     }
   },
+  "cn_semiannual_full": {
+    "as_of": "2026-06-30",
+    "csv_sha256": "3fadda3405908f2bd7b2a29777c61588b03ead613d42fee140ed989d841c083f",
+    "funds": {
+      "563360": {
+        "market": "CN",
+        "published": "2026-08-29",
+        "source": "https://www.sse.com.cn/disclosure/fund/announcement/c/new/2026-08-29/563360_20260829_S0CS.pdf#page=48",
+        "source_sha256": "db4c5e1e990750a694c602f17b9bd64ecf543e22880edfb4e87f6f2d3a42e041",
+        "nav_cny": "31537227447.56",
+        "stock_total_cny": "31417354248.21",
+        "rows": 541
+      },
+      "159915": {
+        "market": "CN",
+        "published": "2026-08-31",
+        "source": "https://static.cninfo.com.cn/finalpage/2026-08-31/1225532088.PDF#page=41",
+        "source_sha256": "e0f0169a8a40e9ef36b569ca5f26536bfe8fcd1c9d5a9c46daa8ec2d7eec27ad",
+        "nav_cny": "46867797647.81",
+        "stock_total_cny": "46822438405.43",
+        "rows": 121
+      },
+      "520500": {
+        "market": "HK",
+        "published": "2026-08-29",
+        "source": "https://www.sse.com.cn/disclosure/fund/announcement/c/new/2026-08-29/520500_20260829_JQBW.pdf#page=41",
+        "source_sha256": "5e805eb31719805b537b2c4dcbed3c73a76845a02c70bd37721b3eb713c6ee0b",
+        "nav_cny": "2450465317.08",
+        "stock_total_cny": "2417767205.22",
+        "rows": 40
+      }
+    }
+  },
   "sector_classification": {
     "source": "https://www.sec.gov/Archives/edgar/data/36405/000003640526000657/vg_500index.htm",
     "published": "2026-11-27",
