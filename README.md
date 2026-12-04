@@ -78,7 +78,9 @@ Dashboard 仅监听本机回环地址并提供指定报告。Worker 自行运行
 
 Dashboard 同时提供仅绑定回环地址的只读查询接口。`GET /api/monitor/status` 返回心跳、行情、策略和运行版本，`GET /api/monitor/signals` 返回各标的的状态摘要，`GET /api/monitor/alerts` 返回本地投递尝试记录，`GET /api/monitor/reviews` 返回决策复查摘要，`GET /api/reference-risk` 返回公开参考组合风险摘要。风险接口只读取已发布的参考风险报告。接口不提供账户写入、交易或通知发送能力，也不读取公开仓库中的私人账户文件。
 
-本地 MCP 查询服务使用 stdio JSON-RPC，启动命令为 `./scripts/vibe mcp`。它只提供 `get_monitor_status`、`get_signal`、`get_alert_history`、`get_decision_reviews` 和 `get_reference_risk` 五个只读工具。可以把 `/absolute/path/to/scripts/vibe` 作为 MCP command，参数使用 `mcp`。该服务不提供账户、交易、通知发送或研究写入工具。
+Dashboard 的「信号历史」读取 `GET /api/monitor/events`，显示最近 10 条触发与失效时间、失效原因和对应投递状态。该接口由同源 Dashboard 携带 `X-Vibe-Local-View: monitor-events` 调用。事件引用包括记录 ID、运行 ID、确认 K 线时点与规则版本。响应限于事件元数据。
+
+本地 MCP 查询服务使用 stdio JSON-RPC，启动命令为 `./scripts/vibe mcp`。它只提供 `get_monitor_status`、`get_signal`、`get_alert_history`、`get_decision_reviews` 、`get_reference_risk` 和 `get_signal_history` 六个只读工具。可以把 `/absolute/path/to/scripts/vibe` 作为 MCP command，参数使用 `mcp`。`get_signal_history` 支持按 `symbol` 筛选并指定 `limit`（1 至 50）。该服务不提供账户、交易、通知发送或研究写入工具。
 
 ### 市场概况
 

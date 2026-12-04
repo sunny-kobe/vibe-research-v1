@@ -101,9 +101,22 @@ def test_dashboard_chromium_and_missing_fields(tmp_path, monkeypatch):
         "decision_reviews": {"status": "PARTIAL", "as_of_date": "2026-12-02", "due": 1,
                              "overdue": 2, "upcoming": 3, "invalid": 1},
     })
+    from v1_2.state import connect
+
+    monitor_db = tmp_path / "monitor.sqlite3"
+    with closing(connect(monitor_db)) as db, db:
+        db.execute("INSERT INTO events (id,symbol,path,config_id,at,trigger,closed_at,close_reason) VALUES (?,?,?,?,?,?,?,?)",
+                   ("sample", "159915", "S1-A", "fixture", "2026-12-01T02:00:00+00:00", "{}",
+                    "2026-12-01T02:05:00+00:00", "STRUCTURE_INVALIDATED"))
+    monkeypatch.setenv("VIBE_MONITOR_DB", str(monitor_db))
     with browser_page(tmp_path) as page:
         assert "尚未配置已确认的账户快照" in page.locator("#portfolio").inner_text()
         page.locator("#opportunities").get_by_text("尚未配置本地观察池", exact=True).wait_for()
+        event = page.locator("#monitor-events").get_by_role("row").filter(has_text="159915")
+        assert "STRUCTURE_INVALIDATED" in event.inner_text()
+        forbidden = page.request.get(urljoin(page.url, "/api/monitor/events"))
+        assert forbidden.status == 403
+
         market = page.locator("#market[data-ready=true]")
         market.wait_for()
         assert "4000.25" in market.get_by_role("row").filter(has_text="沪深300").inner_text()

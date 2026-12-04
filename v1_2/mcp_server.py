@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from .dashboard import (alert_summary, monitor_report, monitor_status,
-                        public_risk_summary, review_summary, signal_summary)
+                        public_risk_summary, review_summary, signal_history, signal_summary)
 
 
 SERVER_NAME = "vibe-research-monitor"
@@ -40,6 +40,12 @@ TOOLS = [
         "get_signal",
         "Read deterministic signal status for all monitored symbols or one symbol.",
         {"symbol": {"type": "string", "description": "Optional configured symbol."}},
+    ),
+    tool_definition(
+        "get_signal_history",
+        "Read local trigger and invalidation events with notification states and evidence references.",
+        {"symbol": {"type": "string", "minLength": 1},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 50}},
     ),
     tool_definition(
         "get_alert_history",
@@ -91,6 +97,11 @@ def call_tool(name, arguments, root, db_path):
                 raise ValueError("symbol must be a non-empty string")
             payload["signals"] = [row for row in payload["signals"] if row["symbol"] == symbol]
         return payload
+    if name == "get_signal_history":
+        symbol = arguments.get("symbol")
+        if symbol is not None and (not isinstance(symbol, str) or not symbol.strip()):
+            raise ValueError("symbol must be a non-empty string")
+        return signal_history(db_path, symbol=symbol, limit=read_limit(arguments))
     if name == "get_alert_history":
         payload = alert_summary(db_path)
         payload["alerts"] = payload["alerts"][:read_limit(arguments)]

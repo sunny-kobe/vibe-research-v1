@@ -15,7 +15,7 @@ from .accounts import AccountEvidenceError, read_checkpoint, unique_object
 from .calendar import CN
 from .exposure import CASH, disclosure_report, normalize_weights
 from .market_overview import market_overview
-from .monitor import health_snapshot
+from .monitor import health_snapshot, str_id
 from .opportunities import read_pool
 from .performance import PerformanceEvidenceError, load_report
 from .risk_policy import evaluate_policy, exact_drawdown
@@ -199,6 +199,41 @@ def alert_summary(db_path):
     }
 
 
+def signal_history(db_path, *, symbol=None, limit=50):
+    if not db_path.is_file():
+        return {"status": "NOT_CONFIGURED", "events": []}
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.execute("BEGIN")
+            entries = db.execute(
+                """SELECT e.id,e.symbol,e.path,e.at,e.closed_at,e.close_reason,e.trigger,o.state
+                   FROM events e LEFT JOIN outbox o ON o.id=e.id AND o.kind='SIGNAL'
+                   WHERE (? IS NULL OR e.symbol=?) ORDER BY e.rowid DESC LIMIT ?""",
+                (symbol, symbol, limit),
+            ).fetchall()
+            events = []
+            for event_id, code, path, at, closed, reason, raw, delivery in entries:
+                invalidation = db.execute("SELECT state FROM outbox WHERE id=? AND kind='INVALIDATION'",
+                                          (str_id(event_id, "invalid"),)).fetchone()
+                try:
+                    trigger = json.loads(raw)
+                    evidence = trigger["evidence"]
+                    provenance = {key: evidence[key] for key in ("round_id", "bar_end", "rule_version")
+                                  if isinstance(evidence.get(key), str)}
+                except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+                    provenance = {}
+                events.append({
+                    "event_id": event_id, "symbol": code, "path": path, "triggered_at": at,
+                    "closed_at": closed, "close_reason": reason, "evidence": provenance,
+                    "signal_delivery": delivery or "NOT_QUEUED",
+                    "invalidation_delivery": invalidation[0] if invalidation else "NOT_QUEUED",
+                })
+    except (OSError, sqlite3.Error):
+        return {"status": "UNKNOWN", "events": []}
+    return {"status": "PASS", "events": events}
+
+
 def review_summary(report):
     reviews = report.get("decision_reviews")
     if not isinstance(reviews, dict):
@@ -294,8 +329,10 @@ class Dashboard(BaseHTTPRequestHandler):
             self.send_header("Location", "/v1_1/dashboard.html")
             self.end_headers()
             return
-        if path in {"/api/portfolio/summary", "/api/opportunities"}:
-            view = "portfolio" if path == "/api/portfolio/summary" else "opportunities"
+        local_views = {"/api/portfolio/summary": "portfolio", "/api/opportunities": "opportunities",
+                       "/api/monitor/events": "monitor-events"}
+        if path in local_views:
+            view = local_views[path]
             port = self.server.server_port
             hosts = self.headers.get_all("Host", [])
             allowed = (len(hosts) == 1 and hosts[0] in {f"127.0.0.1:{port}", f"localhost:{port}"}
@@ -303,6 +340,9 @@ class Dashboard(BaseHTTPRequestHandler):
                        and self.headers.get("X-Vibe-Local-View") == view)
             if not allowed:
                 self.json_response({"status": "FORBIDDEN"}, 403)
+                return
+            if view == "monitor-events":
+                self.json_response(signal_history(self.server.monitor_db))
                 return
             if view == "opportunities":
                 self.json_response(read_pool(self.server.opportunity_pool, datetime.now(timezone.utc),

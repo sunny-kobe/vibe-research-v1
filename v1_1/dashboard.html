@@ -48,6 +48,7 @@
   </section>
   <section class="card asset-card"><h2>个人资产</h2><div id="portfolio">读取中</div></section>
   <section class="card"><h2>实时监控</h2><div id="monitor" class="table-scroll" role="region" aria-label="监控明细" tabindex="0">读取中</div></section>
+  <section class="card"><h2>信号历史</h2><div id="monitor-events" class="table-scroll" role="region" aria-label="信号历史" tabindex="0">读取中</div></section>
   <section class="card opportunity-card"><h2>机会与观察池</h2><div id="opportunities">读取中</div></section>
   <section class="grid table-scroll" id="cards" aria-label="研究摘要" tabindex="0"></section>
   <section class="card"><h2>ETF 回测</h2><div id="backtests" class="muted table-scroll" role="region" aria-label="回测明细" tabindex="0">读取中</div></section>
@@ -360,11 +361,28 @@ async function monitoring() {
       trend.map(([symbol, row]) => [symbol, row?.session_date, ...['S2', 'S3', 'S4'].map(key =>
         row?.stages?.[key]?.status)])) : ''));
 }
+async function renderSignalHistory() {
+  const response = await fetch('/api/monitor/events', {
+    cache: 'no-store', headers: {'X-Vibe-Local-View': 'monitor-events'}
+  });
+  const payload = response.ok ? await response.json() : null;
+  const events = rows(payload?.events).slice(0, 10);
+  if (payload?.status !== 'PASS') {
+    render('monitor-events', payload?.status === 'NOT_CONFIGURED' ? '尚未配置监控事件台账' : '信号历史暂不可用');
+    return;
+  }
+  render('monitor-events', events.length ? table(['标的', '路径', '触发时间', '失效时间', '原因', '触发投递', '失效投递'],
+    events.map(event => [event.symbol, event.path, event.triggered_at, event.closed_at || '活跃',
+      event.close_reason || '—', event.signal_delivery, event.invalidation_delivery])) : '暂无监控事件');
+}
 research().catch(error => {
   select('meta').textContent = error.message;
   for (const id of ['cards', 'backtests', 'shadow', 'risk']) render(id, unknown);
 });
-const refreshMonitor = () => monitoring().catch(() => render('monitor', unknown));
+const refreshMonitor = () => {
+  monitoring().catch(() => render('monitor', unknown));
+  renderSignalHistory().catch(() => render('monitor-events', '信号历史暂不可用'));
+};
 select('refresh-market').addEventListener('click', refreshMarket);
 refreshMarket();
 renderPortfolio().catch(() => render('portfolio', '账户快照暂不可用'));
