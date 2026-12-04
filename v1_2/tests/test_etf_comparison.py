@@ -27,3 +27,12 @@ def test_etf_close_nav_review_uses_same_date_nav_and_reports_only_verified_turno
     assert row["latest_nav_cny"] == Decimal("1.2889")
     assert row["latest_premium_pct"] == (Decimal("1.281") / Decimal("1.2889") - 1) * 100
     assert row["turnover_cny"] == Decimal("859830000")
+
+
+def test_etf_tracking_error_uses_daily_nav_relative_to_disclosed_benchmark():
+    funds = {row["symbol"]: row for row in compare_core_etfs(date(2026, 12, 5))["funds"]}
+    for symbol, expected in (("563360", ".071588"), ("159915", ".069120")):
+        row = funds[symbol]["tracking_error"]
+        assert row["observations"] == 19
+        assert row["annualized_tracking_error_pp"].quantize(Decimal(".000001")) == Decimal(expected)
+    assert funds["520500"]["tracking_error"]["reason"] == "ISSUER_VALUATION_FX_REQUIRED"
