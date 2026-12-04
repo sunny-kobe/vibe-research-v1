@@ -12,7 +12,9 @@ import pandas as pd
 import pytest
 
 from v1_1.data_quality import envelope_records, fetch_endpoint, read_raw_rows
-from v1_1.etf_backtest import build_cash_flow_schedule, simulate_cash_flow_model, trading_rules
+from v1_1.etf_backtest import (MemoryLoader, SymbolProvenance, build_cash_flow_schedule,
+                              run_ma200_holdout, simulate_cash_flow_model, simulate_cost_sensitivity,
+                              trading_rules)
 from v1_1.s1_s4_shadow import evaluate_daily_frame
 from v1_2.calendar import CN, completed_daily, latest_complete_end, phase
 from v1_2.market import Bar, Quote, complete_bars, final_daily_bar, quote_quality
@@ -93,6 +95,78 @@ def test_backtest_reports_daily_capital_exposure_from_same_ledger():
     assert exposures[-1] == pytest.approx(1)
     assert result["max_capital_exposure"] == pytest.approx(1)
     assert result["average_capital_exposure"] == pytest.approx(sum(exposures) / len(exposures))
+
+
+def test_cost_sensitivity_reuses_cash_flow_schedule_and_same_ledger():
+    days = pd.date_range("2026-01-02", periods=101, freq="B")
+    frame = ledger_frame(days, [10] * len(days))
+    report = simulate_cost_sensitivity(
+        frame, "prefunded", 600, market="US", symbol="VOO",
+        scenarios=[{"label": "base"}, {"label": "stress", "commission_multiplier": 2,
+                                  "slippage_ticks": 2}],
+    )
+    assert report["status"] == "PASS"
+    assert report["scenarios"][0]["metrics"]["fees"] == 0
+    assert report["scenarios"][1]["metrics"]["final_value"] < report["scenarios"][0]["metrics"]["final_value"]
+    assert report["scenarios"][1]["metrics"]["fees"] == 0
+    assert report["scenarios"][0]["blocked"] == report["scenarios"][1]["blocked"] == []
+    assert len(report["cash_flow_schedule"]) == 1
+
+
+def test_time_weighted_return_values_old_shares_at_open_before_contribution():
+    frame = ledger_frame(["2025-01-02", "2025-02-03"], [10, 20])
+    ledger = simulate_cash_flow_model(frame, "monthly_external", 100)
+    assert ledger["total_return"] == pytest.approx(.5)
+    assert ledger["time_weighted_return"] == pytest.approx(1.0)
+
+
+def test_cost_sensitivity_missing_warmup_and_execution_evidence():
+    frame = ledger_frame(["2026-04-01", "2026-04-02"], [10, 10])
+    warmup = simulate_cost_sensitivity(frame, "ma200", 1005)
+    assert warmup["status"] == "NOT_VERIFIED"
+    assert warmup["scenarios"][0]["reason"] == "MA200_WARMUP_MISSING"
+    assert warmup["scenarios"][0]["metrics"] is None
+
+    frame.loc[:, "raw_pre_close"] = 8
+    blocked = simulate_cost_sensitivity(frame, "buy_hold", 2000, "CN", symbol="159915")
+    assert blocked["scenarios"][0]["metrics"] is None
+    assert blocked["scenarios"][0]["blocked"][0]["reason"] == "LIMIT_OR_UNFILLABLE"
+
+
+def test_cost_sensitivity_buy_does_not_slip_through_price_limit():
+    frame = ledger_frame(["2026-04-01", "2026-04-02"], [11.998, 11.998])
+    frame.loc[:, "raw_pre_close"] = 10
+    report = simulate_cost_sensitivity(
+        frame, "buy_hold", 2000, "CN", symbol="159915",
+        scenarios=[{"label": "base"}, {"label": "stress", "slippage_ticks": 2}],
+    )
+    base, stress = report["scenarios"]
+    assert base["metrics"]["fees"] == 5
+    assert stress["metrics"] is None
+    assert stress["blocked"][0]["reason"] == "LIMIT_OR_UNFILLABLE"
+
+
+def test_holdout_uses_separate_ledgers_and_never_trades_within_warmup(tmp_path, monkeypatch):
+    days = pd.date_range("2024-01-01", periods=230, freq="B")
+    loader = MemoryLoader(tmp_path)
+    loader._cache["VOO"] = ledger_frame(days, [10] * 230, [10] * 199 + [12] + [10] * 30)
+    loader.provenance["VOO"] = SymbolProvenance(code="VOO", market="us_equity", endpoint="synthetic")
+    loader.metadata["VOO"] = {"data_hash": "synthetic"}
+    scenarios = tmp_path / "costs.json"
+    scenarios.write_text('[{"label":"base"},{"label":"stress","slippage_ticks":2}]')
+    monkeypatch.setenv("VIBE_COST_SENSITIVITY", str(scenarios))
+    start, split, end = (str(days[index].date()) for index in (200, 213, 229))
+    report = run_ma200_holdout("VOO", start, split, end, 500, tmp_path, loader=loader)
+    first, second = (report["windows"][key] for key in ("in_sample", "holdout"))
+    assert first["end"] < second["start"]
+    assert all(window["state"] == "COMPARABLE_PRICE_MODEL" for window in (first, second))
+    for name, left, right in (("in_sample", start, str(days[212].date())), ("holdout", split, end)):
+        ma = json.loads((tmp_path / name / "VOO-ma200/result.json").read_text())
+        passive = json.loads((tmp_path / name / "VOO-buy_hold/result.json").read_text())
+        assert ma["ledger"]["cash_flows"] == passive["ledger"]["cash_flows"] == [
+            {"date": left, "amount": -500}, {"date": right, "amount": 500}]
+        assert all(left <= trade["date"] <= right for trade in ma["ledger"]["trades"])
+        assert ma["cost_sensitivity"]["scenario_sha256"] == passive["cost_sensitivity"]["scenario_sha256"]
 
 
 def test_snapshot_association_and_wrong_date():

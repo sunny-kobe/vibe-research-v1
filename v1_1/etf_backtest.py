@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import hashlib
 import math
 import os
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
-from datetime import date, datetime, timezone
+from dataclasses import asdict, dataclass, replace
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict
@@ -41,6 +42,10 @@ ETF_UNIVERSE = {
     "VOO": ("VOO", "US", "VOO"),
     "QQQM": ("QQQM", "US", "QQQM"),
 }
+LEDGER_METRICS = ("total_return", "time_weighted_return", "xirr", "max_drawdown", "fees", "final_value",
+                  "max_capital_exposure", "average_capital_exposure")
+STRATEGY_MODELS = {"buy_hold": "buy_hold", "monthly_dca": "monthly_external",
+                   "staged": "six_batches", "prefunded": "prefunded", "ma200": "ma200"}
 
 
 class MemoryLoader:
@@ -98,13 +103,18 @@ class MemoryLoader:
         else:
             result = fetch_endpoint("yahoo_kline", code, {"interval": "1d", "range_": "5y"}, self.out_dir / code)
             envelope = result["envelope"]
+            if envelope.get("status") not in {"ok", "partial"}:
+                raise RuntimeError(f"美股 {code} Yahoo 取数失败")
             refs = (envelope.get("extra") or {}).get("raw_files") or []
-            raw_path = next((result_dir / r for r in reversed(refs) if str(r).endswith(".json") and (result_dir := Path(result["out_dir"])) / r), None)
+            result_dir = Path(result["out_dir"])
+            raw_path = next((result_dir / r for r in reversed(refs) if str(r).endswith(".json")), None)
             if raw_path is None or not raw_path.exists():
                 raise RuntimeError(f"美股 {code} 没有可用 Yahoo 原始序列")
             payload = json.loads(raw_path.read_text(encoding="utf-8"))
             chart = (((payload.get("chart") or {}).get("result") or [{}])[0])
-            meta = chart.get("meta") or {}
+            if (chart.get("meta") or {}).get("symbol") != code:
+                raise ValueError("Yahoo 日线标的与请求不符")
+            raw_refs.append(str(raw_path))
             timestamps = chart.get("timestamp") or []
             quote = ((chart.get("indicators") or {}).get("quote") or [{}])[0]
             rows = []
@@ -264,7 +274,8 @@ def trading_rules(market, instrument_type, symbol=None):
 
 
 def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
-                             instrument_type="etf", symbol=None, start=None, distributions=()):
+                             instrument_type="etf", symbol=None, start=None, distributions=(),
+                             rules_override=None, slippage_ticks=0):
     full = df.sort_index()
     if full.empty or full.index.has_duplicates or not math.isfinite(cash_rate) or cash_rate <= -1:
         raise ValueError("invalid price series or cash rate")
@@ -276,7 +287,15 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
         raise ValueError("empty evaluation window or invalid contribution")
     contributions = {day: -value for day, value in schedule}
     deploy = dict(build_cash_flow_schedule(rows.index, "six_batches", amount)) if model == "prefunded" else {}
-    rules = trading_rules(market, instrument_type, symbol)
+    rules = rules_override or trading_rules(market, instrument_type, symbol)
+    if type(slippage_ticks) is not int or slippage_ticks < 0:
+        raise ValueError("invalid slippage ticks")
+    try:
+        slippage = float(Decimal(str(rules.tick)) * slippage_ticks)
+    except OverflowError as exc:
+        raise ValueError("slippage price is not finite") from exc
+    if not math.isfinite(slippage):
+        raise ValueError("slippage price is not finite")
     if model == "ma200" and pd.isna(trend.loc[rows.index[0]]):
         return {"model": model, "status": "NOT_VERIFIED", "reason": "MA200_WARMUP_MISSING"}
     distributions = tuple(distributions)
@@ -302,7 +321,11 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
         distributions_ledger.open(day)
         contribution = contributions.get(day, 0.0)
         if contribution:
-            units += contribution / nav
+            before_contribution = cash + shares * opened + distributions_ledger.receivable
+            opening_nav = before_contribution / units if units else 1.0
+            if opening_nav <= 0:
+                raise ArithmeticError("cannot issue units at nonpositive NAV")
+            units += contribution / opening_nav
             cash += contribution
         if model in {"buy_hold", "monthly_external", "six_batches"}:
             pending += contribution
@@ -314,10 +337,19 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
                 holding_target = bool(desired)
             pending = cash if holding_target else 0
         side = "SELL" if model == "ma200" and holding_target is False and shares else "BUY"
-        quantity = shares if side == "SELL" else rules.quantity(min(pending, cash), opened)
+        execution_price = opened
+        if slippage_ticks:
+            offset = slippage_ticks if side == "BUY" else -slippage_ticks
+            execution_price = float(Decimal(str(opened)) + Decimal(str(rules.tick)) * offset)
+        if side == "SELL":
+            quantity = shares
+        else:
+            quantity = rules.quantity(min(pending, cash), execution_price)
         if quantity > 1e-10:
             reason = None
-            if market == "CN":
+            if not math.isfinite(execution_price) or execution_price <= 0:
+                reason = "INVALID_EXECUTION_PRICE"
+            elif market == "CN":
                 reference = float(row.get("raw_pre_close", math.nan))
                 verified = row.get("reference_verified", False)
                 if pd.isna(verified) or not verified or rules.limit is None or not math.isfinite(reference) or reference <= 0:
@@ -330,13 +362,13 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
                     supplied = (row.get("limit_up", math.nan), row.get("limit_down", math.nan))
                     if all(pd.notna(value) for value in supplied) and (upper, lower) != supplied:
                         reason = "LIMIT_MISMATCH"
-                    elif not lower <= opened <= upper or (side == "BUY" and opened == upper) or (
-                            side == "SELL" and opened == lower):
+                    elif any(not lower <= price <= upper or (side == "BUY" and price == upper) or
+                             (side == "SELL" and price == lower) for price in (opened, execution_price)):
                         reason = "LIMIT_OR_UNFILLABLE"
             if reason:
                 blocked.append({"date": day.isoformat(), "side": side, "reason": reason})
             else:
-                notional = quantity * opened
+                notional = quantity * execution_price
                 fee = rules.fee(notional, side)
                 if side == "BUY":
                     debit = notional + fee
@@ -355,7 +387,7 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
                 if quantity:
                     fees += fee
                     trades.append({"date": day.isoformat(), "side": side, "quantity": quantity,
-                                   "price": opened, "fee": fee, "cash_after": cash})
+                                   "price": execution_price, "fee": fee, "cash_after": cash})
         cash += distributions_ledger.close(day, shares)
         gross_exposure = shares * closed
         value = cash + gross_exposure + distributions_ledger.receivable
@@ -376,13 +408,81 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
     return {"model": model, "cash_flows": [{"date": day.isoformat(), "amount": value} for day, value in flows],
             "final_value": final_value, "invested": invested, "fees": fees, "idle_cash_return": cash_yield,
             "xirr": calculate_xirr(flows) if last_day > schedule[0][0] else None,
-            "total_return": final_value / invested - 1, "max_drawdown": drawdown,
+            "total_return": final_value / invested - 1, "time_weighted_return": nav - 1,
+            "max_drawdown": drawdown,
             "max_capital_exposure": max(exposure_observations, default=None),
             "average_capital_exposure": (sum(exposure_observations) / len(exposure_observations)
                                          if exposure_observations else None),
             "trades": trades, "equity": equity, "blocked": blocked,
             "status": "PARTIAL" if blocked else "PASS", "distribution_cash_cny": distributions_ledger.paid,
             "distribution_payments": distributions_ledger.payments}
+
+
+def simulate_cost_sensitivity(df, model, amount, market="US", *, instrument_type="etf",
+                              symbol=None, start=None, distributions=(), scenarios=None,
+                              cash_rate=0.0):
+    """Run explicit fee and slippage scenarios through the same cash-flow ledger."""
+    base = trading_rules(market, instrument_type, symbol)
+    if scenarios is None:
+        scenarios = [{"label": "base"}]
+    if not isinstance(scenarios, list) or not scenarios:
+        raise ValueError("cost scenarios are required")
+    distributions = tuple(distributions)
+    outputs = []
+    labels = set()
+    multiplier_keys = ("commission_multiplier", "minimum_commission_multiplier", "sell_tax_multiplier")
+    cash_flow_schedule = None
+    for raw in scenarios:
+        if not isinstance(raw, dict) or not isinstance(raw.get("label"), str) or not raw["label"].strip():
+            raise ValueError("cost scenario label is required")
+        label = raw["label"].strip()
+        if label in labels or set(raw) - {"label", "slippage_ticks", *multiplier_keys}:
+            raise ValueError("duplicate cost scenario label or unknown parameter")
+        labels.add(label)
+        multipliers = {key: raw.get(key, 1.0) for key in multiplier_keys}
+        if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
+               for value in multipliers.values()):
+            raise ValueError("cost scenario multipliers must be nonnegative numbers")
+        slippage = raw.get("slippage_ticks", 0)
+        if type(slippage) is not int or slippage < 0:
+            raise ValueError("cost scenario slippage_ticks must be a nonnegative integer")
+        rules = replace(
+            base,
+            commission=base.commission * multipliers["commission_multiplier"],
+            minimum=base.minimum * multipliers["minimum_commission_multiplier"],
+            sell_tax=base.sell_tax * multipliers["sell_tax_multiplier"],
+        )
+        ledger = simulate_cash_flow_model(
+            df, model, amount, cash_rate=cash_rate, market=market,
+            instrument_type=instrument_type, symbol=symbol, start=start,
+            distributions=distributions, rules_override=rules, slippage_ticks=slippage,
+        )
+        schedule = ledger.get("cash_flows", [])[:-1]
+        if cash_flow_schedule is None:
+            cash_flow_schedule = schedule
+        elif schedule != cash_flow_schedule:
+            raise RuntimeError("cost scenarios changed external cash-flow schedule")
+        outputs.append({
+            "label": label,
+            "parameters": {**multipliers, "slippage_ticks": slippage},
+            "effective_costs": asdict(rules),
+            "status": ledger["status"],
+            "reason": ledger.get("reason"),
+            "metrics": ledger_metrics(ledger),
+            "blocked": ledger.get("blocked", []),
+        })
+    statuses = {item["status"] for item in outputs}
+    status = statuses.pop() if len(statuses) == 1 else "PARTIAL"
+    return {"version": 1, "status": status, "model": model, "market": market,
+            "symbol": symbol, "cash_flow_schedule": cash_flow_schedule,
+            "scenarios": outputs,
+            "limitations": ["固定滑点仅为成本假设，未模拟成交队列或成交量冲击"]}
+
+
+def ledger_metrics(ledger):
+    if "final_value" not in ledger or (ledger["blocked"] and not ledger["trades"]):
+        return None
+    return {key: ledger[key] for key in LEDGER_METRICS}
 
 
 def build_a_share_frame(qfq_rows: list[dict[str, Any]], raw_rows: list[dict[str, Any]]) -> pd.DataFrame:
@@ -473,8 +573,6 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
     code, market, label = ETF_UNIVERSE[symbol]
     out = Path(out_root or ROOT / "work" / "v1_1_backtests") / f"{symbol}-{strategy_key}"
     out.mkdir(parents=True, exist_ok=True)
-    models = {"buy_hold": "buy_hold", "monthly_dca": "monthly_external", "staged": "six_batches",
-              "prefunded": "prefunded", "ma200": "ma200"}
     base = {"symbol": symbol, "label": label, "code": code, "market": market, "strategy": strategy_key}
     if strategy_key in {"valuation_percentile", "valuation_trend"}:
         return base | {"status": "NOT_VERIFIED", "reason": "缺少 ETF 历史估值序列"}
@@ -497,20 +595,36 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
             distributions = parse_distributions(raw_actions, symbol)
             distribution_source = {"path": str(path), "sha256": hashlib.sha256(raw_actions).hexdigest(),
                                    "declared_events": len(distributions)}
-    ledger = simulate_cash_flow_model(df, models[strategy_key], cash, market=market, symbol=symbol, start=start,
+    model = STRATEGY_MODELS[strategy_key]
+    ledger = simulate_cash_flow_model(df, model, cash, market=market, symbol=symbol, start=start,
                                       distributions=distributions)
-    names = ("total_return", "xirr", "max_drawdown", "fees", "final_value",
-             "max_capital_exposure", "average_capital_exposure")
-    metrics = {name: ledger[name] for name in names} if all(name in ledger for name in names) else None
-    if market == "CN" and ledger.get("trades") == [] and ledger.get("blocked"):
-        metrics = None
+    cost_sensitivity = None
+    sensitivity_path = os.getenv("VIBE_COST_SENSITIVITY")
+    if sensitivity_path:
+        path = Path(sensitivity_path)
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("COST_SENSITIVITY_ARCHIVE_PATH_INVALID")
+        raw_scenarios = path.read_bytes()
+        scenarios = json.loads(raw_scenarios)
+        if not isinstance(scenarios, list):
+            raise ValueError("cost scenario file must contain a JSON array")
+        cost_sensitivity = simulate_cost_sensitivity(
+            df, model, cash, market=market, symbol=symbol, start=start,
+            distributions=distributions, scenarios=scenarios,
+        )
+        cost_sensitivity["scenario_sha256"] = hashlib.sha256(raw_scenarios).hexdigest()
+    metrics = ledger_metrics(ledger)
     metadata = loader.metadata[code]
     status = "PARTIAL" if ledger["status"] == "PASS" else ledger["status"]
     result = base | {
         "status": status, "reason": ledger.get("reason") or ("未核验历史实际参考价，无法撮合" if metrics is None else None),
         "metrics": metrics, "ledger": ledger, "provenance": asdict(loader.provenance[code]), "metadata": metadata,
-        "run_card": {"engine_version": "V1.2-ledger-1", "code_commit": _git_commit(), "data_hash": metadata["data_hash"],
-                     "start": start, "end": end, "amount": cash, "model": models[strategy_key],
+        "cost_sensitivity": cost_sensitivity,
+        "run_card": {"engine_version": "V1.2-ledger-2", "code_commit": _git_commit(), "data_hash": metadata["data_hash"],
+                     "evaluation_data_hash": _hash_frame(df),
+                     "first_simulated_bar": ledger.get("equity", [{}])[0].get("date"),
+                     "last_simulated_bar": ledger.get("equity", [{}])[-1].get("date"),
+                     "start": start, "end": end, "amount": cash, "model": model,
                      "costs": asdict(trading_rules(market, "etf", symbol)),
                      "cash_distributions": distribution_source},
         "limitations": ["现金分红仅计入已提供的 CNY ETF 公告，拆合股、税费及分红再投资未覆盖", "佣金为示例费率",
@@ -535,7 +649,71 @@ def run_matrix(symbols: list[str], strategies: list[str], out_root: Path | None 
     return payload
 
 
-if __name__ == "__main__":
-    symbols = sys.argv[1].split(",") if len(sys.argv) > 1 else ["159915", "512480", "VOO", "QQQM"]
+def run_ma200_holdout(symbol, start, holdout_start, end, cash, out_root, *, loader=None):
+    first, split, last = map(date.fromisoformat, (start, holdout_start, end))
+    if not first < split <= last:
+        raise ValueError("holdout must start after the first date and no later than the end date")
+    if not math.isfinite(cash) or cash <= 0:
+        raise ValueError("cash must be positive and finite")
+    history_start = (pd.Timestamp(first) - pd.Timedelta(days=450)).date().isoformat()
+    out = Path(out_root)
+    loader = loader or MemoryLoader(out / "data", {"start": history_start, "end": str(last)})
+    windows = {}
+    for name, left, right in (
+        ("in_sample", first, split - timedelta(days=1)),
+        ("holdout", split, last),
+    ):
+        runs = {strategy: run_backtest(symbol, strategy, str(left), str(right), cash, out / name, loader=loader)
+                for strategy in ("ma200", "buy_hold")}
+        ma, passive = runs["ma200"], runs["buy_hold"]
+        comparable = all(run.get("metrics") and not run["ledger"]["blocked"] for run in runs.values())
+        if comparable:
+            comparable = ma["ledger"]["cash_flows"][:-1] == passive["ledger"]["cash_flows"][:-1]
+        windows[name] = {
+            "start": str(left), "end": str(right),
+            "state": "COMPARABLE_PRICE_MODEL" if comparable else "NOT_VERIFIED",
+            "ma200_minus_buy_hold_value": ma["metrics"]["final_value"] - passive["metrics"]["final_value"]
+            if comparable else None,
+            "strategies": {key: {field: run.get(field) for field in
+                                 ("status", "reason", "metrics", "cost_sensitivity", "run_card")}
+                           for key, run in runs.items()},
+        }
+    return {"symbol": symbol, "model": "FIXED_MA200", "capital_per_window": cash,
+            "windows": windows, "limitations": [
+                "每个窗口重新注资。MA200 使用窗口开始前的 200 日历史预热，策略参数固定。",
+                "等额资金价格模型对照。资本暴露分别报告，基金总回报和风险等量比较仍待验证。",
+                "后段为事后指定的时间分段。前瞻样本外、滚动验证和完整公司行动仍待完成。",
+            ]}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("symbols", nargs="?", default="159915,512480,VOO,QQQM")
+    parser.add_argument("--start", default="2024-04-01")
+    parser.add_argument("--holdout-start")
+    parser.add_argument("--end", default="2026-11-30")
+    parser.add_argument("--cash", type=float, default=100_000)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    symbols = args.symbols.split(",")
+    if any(symbol not in ETF_UNIVERSE for symbol in symbols):
+        parser.error("unknown ETF symbol")
+    if args.holdout_start:
+        if len(symbols) != 1 or args.output is None:
+            parser.error("holdout requires one symbol and --output")
+        try:
+            report = run_ma200_holdout(symbols[0], args.start, args.holdout_start, args.end, args.cash, args.output)
+        except ValueError as exc:
+            parser.error(str(exc))
+        payload = json.dumps(report, ensure_ascii=False, indent=2, default=str) + "\n"
+        (args.output / "holdout.json").write_text(payload, encoding="utf-8")
+        print(payload, end="")
+        return
+    if (args.start, args.end, args.cash) != ("2024-04-01", "2026-11-30", 100_000):
+        parser.error("--start, --end and --cash require --holdout-start")
     strategies = ["buy_hold", "monthly_dca", "staged", "prefunded", "ma200", "valuation_percentile", "valuation_trend"]
-    print(json.dumps(run_matrix(symbols, strategies), ensure_ascii=False, indent=2, default=str))
+    print(json.dumps(run_matrix(symbols, strategies, args.output), ensure_ascii=False, indent=2, default=str))
+
+
+if __name__ == "__main__":
+    main()

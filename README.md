@@ -82,6 +82,32 @@ VIBE_EXECUTION_REFERENCES=.local/execution-references python -m v1_1.etf_backtes
 
 每个回测日同时记录证券市值、组合总值和 `capital_exposure`。报告汇总 `max_capital_exposure` 与观察日平均暴露，均来自同一现金流账本。预存资金模型的闲置现金会降低早期暴露比例，不能被投入金额替代。
 
+可选的成本敏感性会对同一价格序列和同一外部现金流日程分别重跑完整账本。情景文件是本地 JSON 数组，可调整佣金、最低佣金、卖出税和滑点档位。
+
+```json
+[
+  {"label": "base"},
+  {"label": "stress", "commission_multiplier": 2, "slippage_ticks": 2}
+]
+```
+
+```sh
+export VIBE_COST_SENSITIVITY=.local/backtest-cost-scenarios.json
+./scripts/vibe v1_1.etf_backtest 159915
+```
+
+结果中的 `cost_sensitivity` 保存情景文件指纹、实际费率、费用、最终资产、总收益、时间加权收益、XIRR、回撤和暴露。空仓期间仍记录现金。零佣金乘以任何倍数仍为零。固定滑点按买入加价、卖出减价计算，A 股同时校验开盘和估算成交价的涨跌停条件。时间加权收益在入金前用当日开盘价给原持仓估值。回撤采样自每日收盘单位净值。
+
+使用固定日期分段，对照同一 ETF 的 MA200 和买入持有。
+
+```sh
+./scripts/vibe v1_1.etf_backtest VOO --start 2024-01-02 \
+  --holdout-start 2025-01-01 --end 2026-11-30 --cash 100000 \
+  --output work/voo-holdout
+```
+
+两个窗口各自重新注资，使用相同起始资金和日期。MA200 只用前一收盘及更早的 K 线，允许窗口开始前预热。完整成交和现金账本分别保存到窗口目录，`holdout.json` 汇总比较。日期由研究者指定，示例属于回溯性分段。美股结果按美元价格口径，股息、风险等量基准及滚动验证待补。
+
 ### 回测的现金分红
 
 人民币境内 ETF 回测可读取发行人公告整理的现金分派。将相同标的的证据文件命名为 `证券代码.json`，设置 `VIBE_CASH_DISTRIBUTIONS` 指向该本地目录。含登记、除息、发放、每份现金额和公告来源的官方样例见 [560610 分红证据格式](v1_2/examples/560610-cash-distributions.json)。
