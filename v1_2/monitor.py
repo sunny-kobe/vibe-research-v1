@@ -13,7 +13,7 @@ from pathlib import Path
 import signal
 import subprocess
 from threading import Event
-from time import monotonic
+from time import monotonic, sleep
 from uuid import uuid4
 
 from .calendar import CN, coverage, latest_complete_end, phase, previous_trading_day, sessions
@@ -497,8 +497,16 @@ def main():
             with db:
                 queue(db, key, f"[TEST] Vibe Research V1.2 通知验收 {key[:8]}。无交易信号。",
                       "TEST", stamp.isoformat(), (stamp + timedelta(minutes=10)).isoformat())
-            drain(db, lambda uid, body: send(args.channel, uid, body), test_id=key)
-            state, receipt = db.execute("SELECT state,receipt FROM outbox WHERE id=?", (key,)).fetchone()
+            while True:
+                drain(db, lambda uid, body: send(args.channel, uid, body), test_id=key)
+                state, receipt, next_at = db.execute(
+                    "SELECT state,receipt,next_at FROM outbox WHERE id=?", (key,)
+                ).fetchone()
+                if state != "PENDING" or args.channel != "lark":
+                    break
+                # Keep the same remote idempotency key after an ambiguous response.
+                delay = datetime.fromisoformat(next_at) - datetime.now(timezone.utc)
+                sleep(max(0, delay.total_seconds()))
         print(encode({"test_id": key[:8], "state": state, "receipt": json.loads(receipt) if receipt else None}))
         if state != "ACCEPTED":
             raise SystemExit(1)

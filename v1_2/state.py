@@ -11,6 +11,10 @@ import subprocess
 LOCAL_REVIEW_KIND = "DECISION_REVIEW"
 
 
+class NotificationConfigurationError(ValueError):
+    """Delivery cannot start with the current local configuration."""
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, default=str, allow_nan=False)
 
@@ -58,6 +62,14 @@ def queue(db, key, body, kind, now, expires=None):
                (key, body, kind, expires, now))
 
 
+def lark_payload(raw):
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def send(channel, key, body):
     if channel == "macos":
         # Pass text as argv, with no script interpolation.
@@ -67,20 +79,28 @@ def send(channel, key, body):
     elif channel == "lark":
         recipient = os.environ.get("VIBE_LARK_USER_ID")
         if not recipient or not recipient.startswith("ou_"):
-            raise ValueError("confirmed recipient VIBE_LARK_USER_ID is required")
+            raise NotificationConfigurationError("LARK_RECIPIENT_NOT_CONFIGURED")
         command = ["lark-cli", "im", "+messages-send", "--as", "bot", "--user-id",
                    recipient, "--text", body, "--idempotency-key", key]
     else:
         raise ValueError("notification channel is disabled")
-    proc = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    except FileNotFoundError as exc:
+        raise NotificationConfigurationError(f"{channel.upper()}_COMMAND_NOT_FOUND") from exc
     if proc.returncode:
+        if channel == "lark":
+            error = lark_payload(proc.stderr).get("error")
+            if isinstance(error, dict) and "keychain not initialized" in str(error.get("message")).lower():
+                raise NotificationConfigurationError("LARK_KEYCHAIN_NOT_INITIALIZED")
         raise RuntimeError(f"{channel} command exit {proc.returncode}")
     if channel == "macos":
         return {"status": "OS_REQUEST_ACCEPTED", "channel": channel}
-    output = json.loads(proc.stdout)
-    message_id = (output.get("data") or {}).get("message_id")
-    if output.get("ok") is not True or not message_id:
-        raise ValueError("Lark message receipt missing")
+    output = lark_payload(proc.stdout)
+    data = output.get("data")
+    message_id = data.get("message_id") if isinstance(data, dict) else None
+    if output.get("ok") is not True or not isinstance(message_id, str) or not message_id.strip():
+        raise ValueError("LARK_RECEIPT_INVALID")
     return {"status": "API_ACCEPTED", "channel": channel, "message_id": message_id}
 
 
@@ -108,9 +128,11 @@ def drain(db, sender, now=None, shadow=True, *, test_id=None, allow_test=True):
                     detail = encode(sender(key, body))
                     status = "ACCEPTED"
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                    detail = encode({"error": str(exc) if type(exc) in (ValueError, RuntimeError)
+                    configuration_error = isinstance(exc, NotificationConfigurationError)
+                    detail = encode({"error": str(exc) if configuration_error or type(exc) in (ValueError, RuntimeError)
                                      else type(exc).__name__})
-                    status = "FAILED" if tries >= 5 else "PENDING"
+                    terminal = tries >= 5 or (kind == "TEST" and configuration_error)
+                    status = "FAILED" if terminal else "PENDING"
                     next_at = (now + timedelta(seconds=min(300, 15 * 2 ** (tries - 1)))).isoformat()
             db.execute("UPDATE outbox SET state=?, tries=?, next_at=?, receipt=? WHERE id=?",
                        (status, tries, next_at, detail, key))

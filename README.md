@@ -251,7 +251,7 @@ python -m v1_2.maintenance prune work/v1_2/monitor.sqlite3 \
 - [策略配置](v1_2/strategy-v3.5.json) 记录 V3.5 目标、正式条款核对状态和工程假设。用 `VIBE_MONITOR_CONFIG` 指向本地副本。正式通知同时要求规则、真实盘中数据及手机通知验收通过。
 - `VIBE_LEDGER_PATH` 默认为 `.local/ledger.json`。确认字段包括 `confirmed`、带时区的 `confirmed_at`、`currency`（CNY）、`global_book_complete`、`leverage`、`positions`（证券及合计数量）、`fills`（每笔含 `symbol`、`deployed_cny`，本轮卖出仍占累计额度）及风险额度 `pending_cny`、`remaining_loss_budget_cny`、`open_risk_cny`、`remaining_theme_budget_cny`。其中 `pending_cny` 只录入尚未从券商可用现金扣除的计划预留。旧字段 `cash_cny`、`global_nav_cny`、`global_equity_cny` 仍可供无账户快照的 Shadow 审核。
 - `VIBE_STOCK_API_BIN` 可指定本地 stock-api 2.7.5。其核验过的行情响应缺少完整时间戳和盘口，只记录补充证据。
-- `python -m v1_2.monitor notify-test --channel macos --db work/v1_2/notify-test.db` 提交一条系统测试通知。使用已配置的飞书 bot 时，将 `VIBE_LARK_USER_ID` 设为自己的受控收件人，再指定 `--channel lark`。Mac 或飞书提交回执与手机实际送达分别验收。
+- `python -m v1_2.monitor notify-test --channel macos --db work/v1_2/notify-test.db` 提交一条系统测试通知。使用已配置的飞书 bot 时，将 `VIBE_LARK_USER_ID` 设为自己的受控收件人，再指定 `--channel lark`。Mac 或飞书提交回执与手机实际送达分别验收。Lark TEST 遇到超时等临时错误，会按发送队列的退避间隔使用同一消息键继续尝试，最多五次。未配置收件人、CLI 缺失或钥匙串未初始化时记录对应原因并结束该次测试。
 
 ### 账户证据与资金审核
 

@@ -18,8 +18,9 @@ from v1_1.etf_backtest import (MemoryLoader, SymbolProvenance, build_cash_flow_s
 from v1_1.s1_s4_shadow import evaluate_daily_frame
 from v1_2.calendar import CN, completed_daily, latest_complete_end, phase
 from v1_2.market import Bar, Quote, complete_bars, final_daily_bar, quote_quality
+from v1_2 import monitor
 from v1_2.monitor import Monitor, health_snapshot
-from v1_2.state import connect, drain, queue
+from v1_2.state import connect, drain, queue, send
 from v1_2.strategy import evaluate, load_config, structures, validate_hk_context
 
 
@@ -379,6 +380,68 @@ def test_notification_dedupe_retry_and_shadow(tmp_path):
         assert attempts == ["x", "x"]
         assert sorted(db.execute("SELECT id,state,tries FROM outbox")) == [
             ("real", "SUPPRESSED", 0), ("x", "ACCEPTED", 2)]
+
+
+def test_lark_test_command_retries_with_the_same_request_id(tmp_path, monkeypatch, capsys):
+    clock = datetime(2026, 12, 1, 8, tzinfo=timezone.utc)
+    request_keys = []
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    def advance(seconds):
+        nonlocal clock
+        clock += timedelta(seconds=seconds)
+
+    def cli(command, **options):
+        request_keys.append(command[command.index("--idempotency-key") + 1])
+        assert "[TEST]" in command[command.index("--text") + 1]
+        if len(request_keys) == 1:
+            raise subprocess.TimeoutExpired(command, options["timeout"])
+        return CompletedProcess(command, 0, '{"ok":true,"data":{"message_id":"om_fixture"}}', "")
+
+    path = tmp_path / "test.sqlite3"
+    monkeypatch.setenv("VIBE_LARK_USER_ID", "ou_fixture")
+    monkeypatch.setattr(subprocess, "run", cli)
+    monkeypatch.setattr("v1_2.state.datetime", Frozen)
+    monkeypatch.setattr(monitor, "datetime", Frozen)
+    monkeypatch.setattr(monitor, "sleep", advance)
+    monkeypatch.setattr(sys, "argv", ["monitor", "notify-test", "--channel", "lark", "--db", str(path)])
+    monitor.main()
+
+    result = json.loads(capsys.readouterr().out)
+    assert result["receipt"] == {"status": "API_ACCEPTED", "channel": "lark", "message_id": "om_fixture"}
+    assert len(request_keys) == 2 and len(set(request_keys)) == 1
+    with closing(connect(path)) as db:
+        assert list(db.execute("SELECT state, tries FROM outbox")) == [("ACCEPTED", 2)]
+        assert list(db.execute("SELECT state FROM delivery_attempts ORDER BY id")) == [("PENDING",), ("ACCEPTED",)]
+
+
+def test_notification_test_reports_keychain_failure_without_storing_cli_output(tmp_path, monkeypatch):
+    cli_error = json.dumps({"ok": False, "error": {"message": "keychain not initialized", "secret": "fixture"}})
+    monkeypatch.setattr(subprocess, "run", lambda command, **_: CompletedProcess(command, 1, "", cli_error))
+    monkeypatch.setenv("VIBE_LARK_USER_ID", "ou_fixture")
+    now = datetime(2026, 12, 1, 8, tzinfo=timezone.utc)
+    with closing(connect(tmp_path / "test.sqlite3")) as db:
+        with db:
+            queue(db, "test", "[TEST] fixture", "TEST", now.isoformat())
+        drain(db, lambda key, body: send("lark", key, body), now=now, test_id="test")
+        state, tries, receipt = db.execute("SELECT state, tries, receipt FROM outbox").fetchone()
+        assert (state, tries, json.loads(receipt)) == ("FAILED", 1, {"error": "LARK_KEYCHAIN_NOT_INITIALIZED"})
+
+
+def test_malformed_lark_receipt_is_a_logged_retry(tmp_path, monkeypatch):
+    monkeypatch.setenv("VIBE_LARK_USER_ID", "ou_fixture")
+    monkeypatch.setattr(subprocess, "run", lambda command, **_: CompletedProcess(command, 0, "[]", ""))
+    now = datetime(2026, 12, 1, 8, tzinfo=timezone.utc)
+    with closing(connect(tmp_path / "test.sqlite3")) as db:
+        with db:
+            queue(db, "signal", "fixture", "SIGNAL", now.isoformat())
+        drain(db, lambda key, body: send("lark", key, body), now=now, shadow=False)
+        state, tries, receipt = db.execute("SELECT state, tries, receipt FROM outbox").fetchone()
+        assert (state, tries, json.loads(receipt)) == ("PENDING", 1, {"error": "LARK_RECEIPT_INVALID"})
 
 
 def test_event_survives_restart_until_invalidated(tmp_path):
