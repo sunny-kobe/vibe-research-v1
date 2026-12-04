@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 
 from .accounts import timestamp, unique_object
 from .portfolio import position_code
+from .research_snapshot import DIGEST, read_snapshot
 from .state import encode
 
 CLASSES = {"RESEARCH", "WATCH", "VALUATION_NOT_MET", "RISK_TOO_HIGH", "INSUFFICIENT_DATA", "EXCLUDED"}
@@ -38,7 +39,28 @@ def validate_item(row, now):
     return record
 
 
-def read_pool(path, now):
+def research_evidence(digest, symbol, archive, now):
+    if digest is None:
+        return {"status": "NOT_LINKED"}
+    if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
+        return {"status": "UNVERIFIED", "reason": "INVALID_FINGERPRINT"}
+    if archive is None:
+        return {"status": "UNVERIFIED", "reason": "ARCHIVE_NOT_CONFIGURED"}
+    try:
+        _, metadata = read_snapshot(archive / f"{digest}.json")
+        if metadata["symbol"] != symbol:
+            return {"status": "UNVERIFIED", "reason": "SYMBOL_MISMATCH"}
+        if timestamp(metadata["captured_at"]) > now:
+            return {"status": "UNVERIFIED", "reason": "FUTURE_CAPTURE"}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return {"status": "UNVERIFIED", "reason": "SNAPSHOT_UNAVAILABLE_OR_INVALID"}
+    complete = (metadata["run_status"] == "complete" and metadata["evidence_scope"] == "COMPLETE"
+                and metadata["evidence_unknown_fetch_time"] == 0
+                and metadata["evidence_fetched_after_completion"] == 0)
+    return {"status": "VERIFIED" if complete else "LIMITED", **metadata}
+
+
+def read_pool(path, now, *, research_archive=None):
     if path is None:
         return {"status": "NOT_CONFIGURED", "items": []}
     try:
@@ -55,14 +77,18 @@ def read_pool(path, now):
             item = validate_item(row, now)
             if item["symbol"] in by_symbol or item["symbol"] in invalid_symbols:
                 raise ValueError("DUPLICATE_OPPORTUNITY")
+            item["research"] = research_evidence(row.get("research_sha256"), item["symbol"], research_archive, now)
             by_symbol[item["symbol"]] = item
         except (ValueError, TypeError, KeyError, AttributeError):
             if isinstance(symbol, str):
                 invalid_symbols.add(symbol)
-                by_symbol.pop(symbol, None)
+                if by_symbol.pop(symbol, None) is not None:
+                    invalid += 1
             invalid += 1
     items = sorted(by_symbol.values(), key=lambda item: (item["priority"], item["symbol"]))
-    return {"status": "PARTIAL" if invalid else "READY", "items": items, "invalid": invalid}
+    unverified = sum(item["research"]["status"] == "UNVERIFIED" for item in items)
+    return {"status": "PARTIAL" if invalid or unverified else "READY", "items": items, "invalid": invalid,
+            "unverified_research": unverified}
 
 
 def import_watch(token_file, port, destination, now):
@@ -106,6 +132,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path)
     parser.add_argument("--import-watch", type=Path, metavar="TOKEN_FILE")
+    parser.add_argument("--research-archive", type=Path)
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     now = datetime.now(timezone.utc)
@@ -113,7 +140,7 @@ def main():
         if args.import_watch is not None:
             print(encode({"status": "IMPORTED", "entries": import_watch(args.import_watch, args.port, args.file, now)}))
         else:
-            result = read_pool(args.file, now)
+            result = read_pool(args.file, now, research_archive=args.research_archive)
             print(encode(result))
             if result["status"] != "READY":
                 raise SystemExit(1)

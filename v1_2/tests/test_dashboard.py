@@ -23,10 +23,11 @@ from v1_2.dashboard import ROOT, portfolio_summary, server
 
 @contextmanager
 def browser_page(root, *, portfolio_checkpoint=None, performance_manifest=None, portfolio_disclosures=None,
-                 portfolio_risk_policy=None, opportunity_pool=None):
+                 portfolio_risk_policy=None, opportunity_pool=None, opportunity_research_archive=None):
     with server(0, root, portfolio_checkpoint=portfolio_checkpoint,
                 performance_manifest=performance_manifest, portfolio_disclosures=portfolio_disclosures,
-                portfolio_risk_policy=portfolio_risk_policy, opportunity_pool=opportunity_pool) as http:
+                portfolio_risk_policy=portfolio_risk_policy, opportunity_pool=opportunity_pool,
+                opportunity_research_archive=opportunity_research_archive) as http:
         thread = Thread(target=http.serve_forever, daemon=True)
         thread.start()
         try:
@@ -296,6 +297,9 @@ def test_dashboard_portfolio_requires_local_request_and_shows_reconciled_totals(
 
 
 def test_upstream_watch_to_dashboard_opportunities(tmp_path, monkeypatch, upstream_api):
+    from v1_2.research_snapshot import build_snapshot, write_snapshot
+    from v1_2.tests.test_research import batch, CAPTURED
+
     port, token_file = upstream_api
     with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
         for symbol in ("VOO", "QQQM"):
@@ -320,6 +324,13 @@ def test_upstream_watch_to_dashboard_opportunities(tmp_path, monkeypatch, upstre
     voo.update(classification="RESEARCH", priority=1, basis="模拟机会依据", thesis="模拟可检验假设",
                counterevidence="模拟反证", next_task="核对披露", entry_condition="通过研究复核",
                exit_condition="假设失效")
+    archive = tmp_path / "research"
+    manifest, report, evidence = batch()
+    manifest.update(symbol="VOO", market="US")
+    saved = write_snapshot(build_snapshot(manifest, report, evidence, captured_at=CAPTURED), archive)
+    voo["research_sha256"] = saved.stem
+    qqqm = next(row for row in records["items"] if row["symbol"] == "QQQM")
+    qqqm["research_sha256"] = saved.stem
     records["items"].append({**voo, "symbol": "NVDA", "counterevidence": ""})
     dump(path, records)
     html = tmp_path / "v1_1/dashboard.html"
@@ -328,19 +339,26 @@ def test_upstream_watch_to_dashboard_opportunities(tmp_path, monkeypatch, upstre
     dump(tmp_path / "outputs/v1_1/latest.json", {})
     dump(tmp_path / "outputs/v1_2/latest.json", {})
     monkeypatch.setattr("v1_2.dashboard.market_overview", lambda: {"indices": []})
-    with browser_page(tmp_path, opportunity_pool=path) as page:
+    with browser_page(tmp_path, opportunity_pool=path, opportunity_research_archive=archive) as page:
         panel = page.locator("#opportunities")
         panel.get_by_text("有 1 条记录待核验", exact=True).wait_for()
+        panel.get_by_text("有 1 个研究引用待核验", exact=True).wait_for()
         selection = panel.get_by_label("分类")
         selection.select_option("RESEARCH")
         assert panel.locator("summary").count() == 1
         panel.get_by_text("VOO · 值得深入研究 · 优先级 1", exact=True).click()
         assert "模拟反证" in panel.inner_text() and "假设失效" in panel.inner_text()
+        assert "已归档，仍有研究缺口" in panel.inner_text()
+        assert "1 / 2" in panel.inner_text()
+        assert "synthetic report content" not in panel.inner_text()
         selection.select_option("INSUFFICIENT_DATA")
         assert "QQQM" in panel.locator("summary").inner_text()
         assert "NVDA" not in panel.inner_text()
         response = page.request.get(urljoin(page.url, "/api/opportunities"))
         assert response.status == 403
+        saved.write_bytes(saved.read_bytes() + b" ")
+        page.reload()
+        panel.get_by_text("有 2 个研究引用待核验", exact=True).wait_for()
 
 
 def test_read_only_monitor_api(tmp_path):

@@ -279,7 +279,20 @@ async function renderOpportunities() {
   const fields = [['发现时间', 'discovered_at'], ['发现依据', 'basis'], ['当前假设', 'thesis'],
     ['潜在反证', 'counterevidence'], ['研究任务', 'next_task'], ['进入条件', 'entry_condition'],
     ['退出条件', 'exit_condition']];
+  const researchLabel = {NOT_LINKED: '待关联', VERIFIED: '已核验', LIMITED: '已归档，仍有研究缺口',
+    UNVERIFIED: '待核验'};
+  const researchRows = research => {
+    const result = [['研究证据', researchLabel[research?.status] || '待核验']];
+    if (['VERIFIED', 'LIMITED'].includes(research?.status)) {
+      result.push(['研究运行', research.run_id],
+        ['运行状态', research.run_status === 'complete' ? '已完成' : '部分完成'],
+        ['已归档证据', research.evidence_count + ' / ' + research.evidence_total],
+        ['归档时间', research.captured_at], ['报告指纹', research.sha256]);
+    }
+    return result;
+  };
   render('opportunities', (pool.invalid ? '<p>有 ' + esc(pool.invalid) + ' 条记录待核验</p>' : '') +
+    (pool.unverified_research ? '<p>有 ' + esc(pool.unverified_research) + ' 个研究引用待核验</p>' : '') +
     '<label>分类 <select id="opportunity-filter"><option value="">全部</option>' +
     Object.entries(labels).map(([value, label]) => '<option value="' + esc(value) + '">' + esc(label) + '</option>').join('') +
     '</select></label><div id="opportunity-results"></div>');
@@ -289,7 +302,8 @@ async function renderOpportunities() {
     select('opportunity-results').innerHTML = filtered.map(item =>
       '<details><summary>' + esc([item.symbol, item.name, labels[item.classification],
         '优先级 ' + item.priority].filter(Boolean).join(' · ')) + '</summary><dl>' +
-      [...fields.map(([label, key]) => [label, item[key]]), ['来源', rows(item.source_refs).join('\n')]]
+      [...fields.map(([label, key]) => [label, item[key]]), ['来源', rows(item.source_refs).join('\n')],
+        ...researchRows(item.research)]
         .map(([label, value]) => '<dt>' + esc(label) + '</dt><dd>' + esc(value || '待补充') + '</dd>').join('') +
       '</dl></details>').join('') || '<p>没有符合所选分类的记录</p>';
   };

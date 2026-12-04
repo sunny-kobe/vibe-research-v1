@@ -114,6 +114,8 @@ VIBE_DASHBOARD_OPPORTUNITIES=.local/opportunities.json ./scripts/vibe dashboard
 
 在本地文件编辑每条记录。优先级 1 最高，分类可用 `RESEARCH`、`WATCH`、`VALUATION_NOT_MET`、`RISK_TOO_HIGH`、`INSUFFICIENT_DATA` 或 `EXCLUDED`。除「数据不足」外，记录需要填写发现依据 `basis`、当前假设 `thesis`、反证 `counterevidence`、研究任务 `next_task`、进入观察条件 `entry_condition`、退出条件 `exit_condition` 和来源 `source_refs`。首页按优先级排序，支持分类筛选和展开详情。手动新增时填写代码 `symbol` 和带时区的发现时间 `discovered_at`。
 
+已有归档研究可在本地记录中填写 `research_sha256`，值为归档文件名中的 64 位指纹。验证观察池时可用 `--research-archive .local/research`。在首页查看时，启动命令同时设置 `VIBE_DASHBOARD_RESEARCH_ARCHIVE=.local/research`。详情显示研究完成状态、证据数量、归档时间和指纹。研究正文沿用 `research_snapshot inspect` 核验后的本地归档。
+
 ### 回测的交易日参考价
 
 有 Shadow 监控原始行情的交易日，可从私有 SQLite 导出已接受的腾讯报价观察，再用相同日期的未复权日线复核。示例命令使用已有的收盘日证据。

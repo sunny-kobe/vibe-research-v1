@@ -305,7 +305,8 @@ class Dashboard(BaseHTTPRequestHandler):
                 self.json_response({"status": "FORBIDDEN"}, 403)
                 return
             if view == "opportunities":
-                self.json_response(read_pool(self.server.opportunity_pool, datetime.now(timezone.utc)))
+                self.json_response(read_pool(self.server.opportunity_pool, datetime.now(timezone.utc),
+                                             research_archive=self.server.opportunity_research_archive))
                 return
             self.json_response(portfolio_summary(
                 self.server.portfolio_checkpoint, datetime.now(timezone.utc),
@@ -338,7 +339,8 @@ class Dashboard(BaseHTTPRequestHandler):
 
 
 def server(port, root=ROOT, monitor_db=None, *, portfolio_checkpoint=None, performance_manifest=None,
-           portfolio_disclosures=None, portfolio_risk_policy=None, opportunity_pool=None):
+           portfolio_disclosures=None, portfolio_risk_policy=None, opportunity_pool=None,
+           opportunity_research_archive=None):
     http = ThreadingHTTPServer(("127.0.0.1", port), Dashboard)
     http.report_root = root.resolve()
     http.monitor_db = Path(monitor_db or os.getenv("VIBE_MONITOR_DB", ROOT / "work" / "v1_2" / "monitor.sqlite3")).resolve()
@@ -347,6 +349,7 @@ def server(port, root=ROOT, monitor_db=None, *, portfolio_checkpoint=None, perfo
     http.portfolio_disclosures = portfolio_disclosures
     http.portfolio_risk_policy = portfolio_risk_policy
     http.opportunity_pool = opportunity_pool
+    http.opportunity_research_archive = opportunity_research_archive
     return http
 
 
@@ -356,9 +359,11 @@ if __name__ == "__main__":
     disclosures = os.getenv("VIBE_DASHBOARD_FUND_DISCLOSURES")
     risk_policy = os.getenv("VIBE_DASHBOARD_RISK_POLICY")
     opportunities = os.getenv("VIBE_DASHBOARD_OPPORTUNITIES")
+    opportunity_research = os.getenv("VIBE_DASHBOARD_RESEARCH_ARCHIVE")
     with server(5932, portfolio_checkpoint=Path(checkpoint).expanduser() if checkpoint else None,
                 performance_manifest=Path(history).expanduser() if history else None,
                 portfolio_disclosures=Path(disclosures).expanduser() if disclosures else None,
                 portfolio_risk_policy=Path(risk_policy).expanduser() if risk_policy else None,
-                opportunity_pool=Path(opportunities).expanduser() if opportunities else None) as http:
+                opportunity_pool=Path(opportunities).expanduser() if opportunities else None,
+                opportunity_research_archive=Path(opportunity_research).expanduser() if opportunity_research else None) as http:
         http.serve_forever()
