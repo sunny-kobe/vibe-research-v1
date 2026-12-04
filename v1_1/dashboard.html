@@ -139,6 +139,9 @@ async function renderPortfolio() {
       ['今日收益', performance.today_gain_cny == null ? '待核对日初估值' : money(performance.today_gain_cny)],
       ['累计收益', money(performance.gain_cny)],
       [rateLabel, rate == null ? '待核验' : pct(Number(rate))],
+      ['估值点最大回撤', performance.exact_drawdown == null ? '待核验' : pct(Number(performance.exact_drawdown))],
+      ['沪深交易日采样年化波动率', performance.historical_risk?.annualized_volatility == null ?
+        '待核验' : pct(Number(performance.historical_risk.annualized_volatility))],
     ]) + '<p>累计起点 ' + esc(performance.from.replace('T', ' ')) + '</p>';
   } else {
     const messages = {

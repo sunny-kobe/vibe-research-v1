@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 
 from .accounts import AccountEvidenceError, CURRENCIES, amount, read_checkpoint, timestamp, unique_object
-from .calendar import CN
+from .calendar import CN, previous_trading_day, sessions
 from .state import encode
 
 EXTERNAL = {"deposit", "withdraw"}
@@ -160,6 +160,51 @@ def investment_xirr(points, invest_flows):
     return result, "SOLVED"
 
 
+def exact_drawdown(performance):
+    periods = performance.get("periods", [])
+    value = peak = Decimal(1)
+    drawdown = Decimal(0)
+    if not periods:
+        return None
+    for row in periods:
+        if row.get("method") != "EXACT_TWR" or row.get("return") is None:
+            return None
+        change = amount(row["return"])
+        if change < -1:
+            return None
+        value *= 1 + change
+        peak = max(peak, value)
+        drawdown = max(drawdown, (peak - value) / peak)
+    return drawdown
+
+
+def historical_risk(points, periods):
+    drawdown = exact_drawdown({"periods": periods})
+    result = {"max_drawdown": drawdown, "annualized_volatility": None,
+              "observations": len(periods), "volatility_basis": None}
+    if drawdown is None:
+        return result | {"volatility_status": "EXACT_TWR_REQUIRED"}
+    if len(periods) < 2:
+        return result | {"volatility_status": "INSUFFICIENT_RETURNS"}
+    times = [point.at.astimezone(CN) for point in points]
+    try:
+        consecutive = all(
+            left.time() == right.time() and sessions(left.date()) and sessions(right.date())
+            and previous_trading_day(right.date()) == left.date()
+            for left, right in zip(times, times[1:])
+        )
+    except ValueError:
+        consecutive = False
+    if not consecutive:
+        return result | {"volatility_status": "CONSECUTIVE_CN_SESSIONS_REQUIRED"}
+    returns = [row["return"] for row in periods]
+    mean = sum(returns) / len(returns)
+    variance = sum((value - mean) ** 2 for value in returns) / (len(returns) - 1)
+    return result | {"annualized_volatility": (variance * 252).sqrt(),
+                     "volatility_basis": "EXACT_TWR_CN_SESSION_SAMPLING_252",
+                     "volatility_status": "MODELED"}
+
+
 def build_report(points, flows, scope, *, include_xirr=True):
     periods = group_journal(points, flows, scope)
     periods_out, investor_flows = [], []
@@ -207,6 +252,7 @@ def build_report(points, flows, scope, *, include_xirr=True):
         "xirr_annualized": annualized, "xirr_status": xirr_status,
         "checkpoints": [{"at": p.at.isoformat(), "nav_cny": p.nav, **p.evidence} for p in points],
         "periods": periods_out,
+        "historical_risk": historical_risk(points, periods_out),
     }
 
 

@@ -191,3 +191,23 @@ def test_foreign_flow_at_checkpoint_must_use_same_valuation_fx():
     entry = Flow("one", end.at, "broker", "USD", "deposit", Decimal(10), None, Decimal(8))
     with pytest.raises(ValueError, match="EXTERNAL_FLOW_CHECKPOINT_FX_MISMATCH"):
         build_report([start, end], [entry], {"broker"})
+
+
+def test_daily_risk_uses_checkpoint_returns_and_checks_trading_session_spacing():
+    # Friday, Monday, Tuesday are consecutive sessions across a weekend.
+    points = [point("2026-11-27", "100", broker=10),
+              point("2026-11-30", "160", broker=60),
+              point("2026-12-01", "128", broker=60)]
+    deposit = flow("deposit", "2026-11-30", "deposit", "50")
+    report = build_report(points, [deposit], {"broker"}, include_xirr=False)
+    risk = report["historical_risk"]
+    assert risk["max_drawdown"] == Decimal(".2")
+    assert risk["observations"] == 2
+    assert risk["annualized_volatility"] == (Decimal(".045") * 252).sqrt()
+    assert risk["volatility_basis"] == "EXACT_TWR_CN_SESSION_SAMPLING_252"
+
+    points[-1] = point("2026-12-02", "128", broker=60)
+    sparse = build_report(points, [deposit], {"broker"}, include_xirr=False)["historical_risk"]
+    assert sparse["max_drawdown"] == Decimal(".2")
+    assert sparse["annualized_volatility"] is None
+    assert sparse["volatility_status"] == "CONSECUTIVE_CN_SESSIONS_REQUIRED"

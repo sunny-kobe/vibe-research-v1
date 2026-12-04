@@ -18,7 +18,7 @@ from .market_overview import market_overview
 from .monitor import health_snapshot, str_id
 from .opportunities import read_pool
 from .performance import PerformanceEvidenceError, load_report
-from .risk_policy import evaluate_policy, exact_drawdown
+from .risk_policy import evaluate_policy
 from .state import encode
 from .strategy import load_config
 
@@ -68,7 +68,8 @@ def portfolio_performance(manifest, at, nav, evidence, now):
     return {"status": "RECONCILED", "from": report["checkpoints"][0]["at"],
             "gain_cny": report["gain_cny"], "twr": report["twr"],
             "linked_modified_dietz": report["linked_modified_dietz"], "today_gain_cny": daily,
-            "exact_drawdown": exact_drawdown(report)}
+            "exact_drawdown": report["historical_risk"]["max_drawdown"],
+            "historical_risk": report["historical_risk"]}
 
 
 def portfolio_policy(path, report, values, drawdown):

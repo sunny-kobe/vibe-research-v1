@@ -341,6 +341,8 @@ python -m v1_2.performance .local/history/manifest.json
 
 报告先逐区间核对每个账户、每个币种的期初现金加流水是否等于期末现金。通过后提供估值序列、扣除净出入金的人民币投资盈亏、TWR 和资金加权收益 XIRR。估值点视为该时点的资金已入账。缺少资金流时点估值时只给链式 Modified Dietz 近似值，按区间内实际时间做权重。XIRR 复用上游按中国时区归日及 365 天年化的求解器，多次符号切换的资金序列暂不发布单一 XIRR。现金对账验证金额一致性，流水的范围和分类依赖已确认的账单。[CFA Institute 收益计算说明](https://www.gipsstandards.org/standards/gips-standards-for-firms/gips-standards-handbook-for-firms/)
 
+历史风险使用已对账的精确时间加权收益路径。最大回撤按记录的估值点计算。年化波动率至少需要两段等时刻、连续沪深交易日收益，用样本标准差乘以 √252。这是沪深交易日采样口径。估值点不足、缺交易日或使用 Modified Dietz 时，波动率显示待核验。
+
 ### ETF 穿透与组合重叠
 
 用公开披露查看公司敞口、基金之间的已披露重叠、投资归属国与行业覆盖。报告区分基金实际持仓和未覆盖权重，支持两条输入路径。

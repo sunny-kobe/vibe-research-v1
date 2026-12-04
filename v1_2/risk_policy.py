@@ -3,6 +3,7 @@ from csv import Error as CsvError
 from decimal import Decimal, DecimalException
 
 from .accounts import CURRENCIES, amount
+from .performance import exact_drawdown
 
 ZERO = Decimal(0)
 ONE = Decimal(1)
@@ -31,24 +32,6 @@ def weight_check(rule, raw_limit, lower=None, upper=None, *, floor=False):
         status = "UNKNOWN"
     return {"rule": rule, "status": status, "direction": "MIN" if floor else "MAX", "limit": limit,
             "observed": lower, "lower": lower, "upper": upper}
-
-
-def exact_drawdown(performance):
-    periods = performance.get("periods", [])
-    value = peak = ONE
-    drawdown = ZERO
-    if not periods:
-        return None
-    for row in periods:
-        if row.get("method") != "EXACT_TWR" or row.get("return") is None:
-            return None
-        change = amount(row["return"])
-        if change < -ONE:
-            return None
-        value *= ONE + change
-        peak = max(peak, value)
-        drawdown = max(drawdown, (peak - value) / peak)
-    return drawdown
 
 
 def matched_drawdown(performance, evidence):
