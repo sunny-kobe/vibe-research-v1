@@ -31,8 +31,9 @@ def test_etf_close_nav_review_uses_same_date_nav_and_reports_only_verified_turno
 
 def test_etf_tracking_error_uses_daily_nav_relative_to_disclosed_benchmark():
     funds = {row["symbol"]: row for row in compare_core_etfs(date(2026, 12, 5))["funds"]}
-    for symbol, expected in (("563360", ".071588"), ("159915", ".069120")):
+    for symbol, expected, count in (("563360", ".192696", 62), ("159915", ".105108", 62),
+                                    ("520500", ".779604", 19)):
         row = funds[symbol]["tracking_error"]
-        assert row["observations"] == 19
+        assert row["observations"] == count
         assert row["annualized_tracking_error_pp"].quantize(Decimal(".000001")) == Decimal(expected)
-    assert funds["520500"]["tracking_error"]["reason"] == "ISSUER_VALUATION_FX_REQUIRED"
+    assert len(funds["520500"]["tracking_error"]["fx_source_sha256"]) == 2
