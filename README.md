@@ -56,6 +56,8 @@ Dashboard 仅监听本机回环地址并提供指定报告。Worker 自行运行
 
 Dashboard 同时提供仅绑定回环地址的只读查询接口。`GET /api/monitor/status` 返回心跳、行情、策略和运行版本，`GET /api/monitor/signals` 返回各标的的状态摘要，`GET /api/monitor/alerts` 返回本地投递尝试记录，`GET /api/monitor/reviews` 返回决策复查摘要，`GET /api/reference-risk` 返回公开参考组合风险摘要。风险接口只读取已发布的参考风险报告。接口不提供账户写入、交易或通知发送能力，也不读取公开仓库中的私人账户文件。
 
+本地 MCP 查询服务使用 stdio JSON-RPC，启动命令为 `./scripts/vibe mcp`。它只提供 `get_monitor_status`、`get_signal`、`get_alert_history`、`get_decision_reviews` 和 `get_reference_risk` 五个只读工具。可以把 `/absolute/path/to/scripts/vibe` 作为 MCP command，参数使用 `mcp`。该服务不提供账户、交易、通知发送或研究写入工具。
+
 ### 回测的交易日参考价
 
 有 Shadow 监控原始行情的交易日，可从私有 SQLite 导出已接受的腾讯报价观察，再用相同日期的未复权日线复核。示例命令使用已有的收盘日证据。
