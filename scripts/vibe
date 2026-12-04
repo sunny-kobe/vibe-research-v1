@@ -1,0 +1,52 @@
+#!/bin/sh
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT_DIR"
+
+if [ -n "${VIBE_RESEARCH_PYTHON:-}" ]; then
+  PYTHON="$VIBE_RESEARCH_PYTHON"
+elif [ -x "$ROOT_DIR/.venv/bin/python" ]; then
+  PYTHON="$ROOT_DIR/.venv/bin/python"
+elif command -v python3.12 >/dev/null 2>&1; then
+  PYTHON=$(command -v python3.12)
+elif command -v python3 >/dev/null 2>&1; then
+  PYTHON=$(command -v python3)
+else
+  echo "Python is unavailable. Run ./scripts/bootstrap or set VIBE_RESEARCH_PYTHON." >&2
+  exit 1
+fi
+
+if [ "$#" -eq 0 ]; then
+  echo "Usage: ./scripts/vibe <alias|python-module> [args...]" >&2
+  echo "Aliases: monitor, dashboard, audit, replay, test" >&2
+  exit 2
+fi
+
+case "$1" in
+  monitor)
+    shift
+    exec "$PYTHON" -m v1_2.monitor "$@"
+    ;;
+  dashboard)
+    shift
+    exec "$PYTHON" -m v1_2.dashboard "$@"
+    ;;
+  audit)
+    shift
+    exec "$PYTHON" -m v1_1.run_audit "$@"
+    ;;
+  replay)
+    shift
+    exec "$PYTHON" -m v1_2.replay "$@"
+    ;;
+  test)
+    shift
+    exec "$PYTHON" -m pytest -q v1_1/tests v1_2/tests "$@"
+    ;;
+  *)
+    MODULE="$1"
+    shift
+    exec "$PYTHON" -m "$MODULE" "$@"
+    ;;
+esac

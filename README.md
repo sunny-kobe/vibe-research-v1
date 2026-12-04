@@ -9,9 +9,8 @@
 监控和 Dashboard 使用 Python 3.12 标准库。回测、原版端点和浏览器测试使用锁定依赖。已有上游目录可直接复用。
 
 ```sh
-python3.12 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements-v1.2.lock
+./scripts/bootstrap
+# bootstrap also installs the Chromium browser used by the real Dashboard tests.
 
 # 已有上游 checkout 时，将该路径指向现有目录。
 git clone https://github.com/simonlin1212/Vibe-Research.git Vibe-Research
@@ -22,14 +21,14 @@ export VIBE_RESEARCH_PYTHON="$PWD/.venv/bin/python"
 
 ## 启停与核验
 
-从仓库根目录运行。首次使用可以执行 `probe`，交易时段走实时核验，收盘后取得报价并确认当日日 K。
+从仓库根目录运行。`./scripts/vibe` 优先使用 `VIBE_RESEARCH_PYTHON`，其次使用项目 `.venv`、`python3.12` 或 `python3`，因此不依赖系统 `python` 别名或固定安装路径。首次使用可以执行 `probe`，交易时段走实时核验，收盘后取得报价并确认当日日 K。
 
 ```sh
-python -m v1_2.monitor probe
+./scripts/vibe monitor probe
 mkdir -p work/v1_2
-nohup python -m v1_2.monitor run </dev/null >>work/v1_2/monitor.log 2>&1 &
+nohup ./scripts/vibe monitor run </dev/null >>work/v1_2/monitor.log 2>&1 &
 echo $! >work/v1_2/monitor.pid
-python -m v1_2.monitor health
+./scripts/vibe monitor health
 tail -f work/v1_2/monitor.log
 ```
 
@@ -48,10 +47,10 @@ Worker 会在每轮开始和完成时重新计算交易时段。若报价或分�
 520500 的港股证据必须同时提供带时区 `as_of` 和 `source_ref` 的 HSIDI 指数、成分参与度、ETF IOPV、HKD/CNY 汇率和 ETF 价格。参与度需要说明上涨、下跌和总成分数量及改善状态。程序根据 ETF 报价和 IOPV 计算折溢价，并按 `hk_max_premium_pct` 校验。证据缺失、过期、时段不同步或折溢价超限时，策略保持 `UNKNOWN`。
 
 ```sh
-python -m v1_1.run_audit
-python -m v1_2.dashboard
+./scripts/vibe audit
+./scripts/vibe dashboard
 # 随后浏览 http://127.0.0.1:5932/
-python -m v1_2.replay --start 2026-11-30 --end 2026-12-01
+./scripts/vibe replay --start 2026-11-30 --end 2026-12-01
 ```
 
 Dashboard 仅监听本机回环地址并提供指定报告。Worker 自行运行，健康检查可通过 `python -m v1_2.monitor health` 从 SQLite 只读取得。健康检查返回 `PASS`、`DEGRADED`、`STALE` 或 `UNKNOWN`，其中 `STALE` 表示最近心跳超过配置的 180 秒阈值，`UNKNOWN` 也覆盖交易日历未核验。自动监察可加 `--strict`，此时只有 `PASS` 返回零退出码。A 股日历已核验至 2026 年末，港股日历已核验至 2027 年末。Worker 在当前已核验日历只剩 31 天时提示续期。
@@ -391,7 +390,7 @@ python -m v1_2.decision verify "$revision" --research-archive .local/research --
 
 ```sh
 python -m playwright install chromium
-python -m pytest -q v1_1/tests v1_2/tests
+./scripts/vibe test
 
 # 读取本机真实的报告再跑 Chromium 验收，可叠加 VIBE_BROWSER_CHROME=1 使用已安装的 Chrome。
 VIBE_BROWSER_REAL_REPORTS=1 python -m pytest -q v1_2/tests/test_dashboard.py

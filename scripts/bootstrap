@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+
+if [ -n "${VIBE_RESEARCH_PYTHON:-}" ] && command -v "$VIBE_RESEARCH_PYTHON" >/dev/null 2>&1; then
+  BOOTSTRAP_PYTHON=$(command -v "$VIBE_RESEARCH_PYTHON")
+elif command -v python3.12 >/dev/null 2>&1; then
+  BOOTSTRAP_PYTHON=$(command -v python3.12)
+else
+  echo "Python 3.12 is required. Set VIBE_RESEARCH_PYTHON to a Python 3.12 executable." >&2
+  exit 1
+fi
+
+VENV_DIR="$ROOT_DIR/.venv"
+if [ ! -x "$VENV_DIR/bin/python" ]; then
+  "$BOOTSTRAP_PYTHON" -m venv "$VENV_DIR"
+fi
+
+"$VENV_DIR/bin/python" -m pip install -r "$ROOT_DIR/requirements-v1.2.lock"
+"$VENV_DIR/bin/python" -m playwright install chromium
+echo "Environment ready at $VENV_DIR"
+echo "Run ./scripts/vibe test to execute the project regression suite."
