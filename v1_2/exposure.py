@@ -6,6 +6,7 @@ from decimal import Decimal
 from itertools import combinations
 import json
 from pathlib import Path
+import re
 from xml.etree.ElementTree import ParseError
 
 from .accounts import AccountEvidenceError, amount, currency_of, read_checkpoint, unique_object
@@ -18,6 +19,21 @@ REFERENCE = {"VOO": ".35", "QQQM": ".35", "NVDA": ".15", "GOOGL": ".15"}
 KNOWN_FUNDS = set(SEC_SERIES) | {"159915", "159819", "515880", "512480", "520500", "563360"}
 DIRECT_CUSIPS = {"NVDA": "67066G104", "GOOGL": "02079K305", "GOOG": "02079K107",
                  "AAPL": "037833100", "MSFT": "594918104", "AVGO": "11135F101"}
+
+
+def reviewed_cross_listings(as_of):
+    catalog = json.loads(CATALOG.read_bytes(), object_pairs_hook=unique_object)
+    mappings = {}
+    used_hk = set()
+    for issuer, row in catalog.get("issuer_cross_listings", {}).items():
+        hk = row["hk"]
+        if (not re.fullmatch(r"CN:[0-9]{6}", issuer) or not re.fullmatch(r"HK:[0-9]{5}", hk)
+                or hk in used_hk or not re.fullmatch(r"[0-9a-f]{64}", row["sha256"])):
+            raise ValueError("CROSS_LISTING_EVIDENCE_INVALID")
+        used_hk.add(hk)
+        if date.fromisoformat(row["published"]) <= as_of:
+            mappings[issuer] = row
+    return mappings
 
 
 def analyze(weights, funds, as_of, max_age_days, sectors=None):
@@ -43,15 +59,18 @@ def analyze(weights, funds, as_of, max_age_days, sectors=None):
                 "excluded_rows_by_asset_type": disclosure.excluded,
             }
 
+    cross_listings = reviewed_cross_listings(as_of)
+    aliases = {row["hk"]: issuer for issuer, row in cross_listings.items()}
     identifiers = defaultdict(set)
-    issuer_metadata = {}
+    issuer_metadata = {issuer: row["name"] for issuer, row in cross_listings.items()}
     issuer_countries = defaultdict(set)
     for disclosure in active.values():
         for holding in disclosure.holdings:
             if holding.issuer:
+                issuer = aliases.get(holding.issuer, holding.issuer)
                 if holding.security:
-                    identifiers[holding.security].add(holding.issuer)
-                issuer_metadata.setdefault(holding.issuer, holding.name)
+                    identifiers[holding.security].add(issuer)
+                issuer_metadata.setdefault(issuer, holding.name)
                 if holding.country:
                     issuer_countries[holding.issuer].add(holding.country)
     security_to_issuer = {security: next(iter(issuers)) for security, issuers in identifiers.items()
@@ -69,6 +88,7 @@ def analyze(weights, funds, as_of, max_age_days, sectors=None):
                 issuer = holding.issuer or security_to_issuer.get(holding.security)
                 if not issuer:
                     continue
+                issuer = aliases.get(issuer, issuer)
                 source_weights[issuer] += holding.weight
                 indirect[issuer] += weight * holding.weight
                 if holding.country:
@@ -85,13 +105,15 @@ def analyze(weights, funds, as_of, max_age_days, sectors=None):
             fund_status.setdefault(symbol, {"status": "DISCLOSURE_MISSING"})
         elif symbol != CASH:
             listed = f"HK:{symbol[:-3]}" if symbol.endswith(".HK") else f"CN:{symbol}"
-            identifier = listed if listed in issuer_metadata else security_to_issuer.get(DIRECT_CUSIPS.get(symbol))
+            canonical = aliases.get(listed, listed)
+            identifier = canonical if canonical in issuer_metadata else security_to_issuer.get(DIRECT_CUSIPS.get(symbol))
             if not identifier:
                 unclassified_positions[symbol] = weight
                 continue
             direct[identifier] += weight
-            if len(issuer_countries[identifier]) == 1:
-                country[next(iter(issuer_countries[identifier]))] += weight
+            observed_countries = issuer_countries[listed if identifier in cross_listings else identifier]
+            if len(observed_countries) == 1:
+                country[next(iter(observed_countries))] += weight
 
     issuers = []
     sector_totals = defaultdict(Decimal)
@@ -129,7 +151,9 @@ def analyze(weights, funds, as_of, max_age_days, sectors=None):
         "known_equity_weight": disclosed_equity,
         "identified_equity_weight": identified_weight, "cash_weight": cash,
         "unallocated_weight": 1 - cash - identified_weight, "unclassified_positions": unclassified_positions,
-        "issuers": issuers, "funds": fund_status, "overlap": overlap,
+        "issuers": issuers, "funds": fund_status, "overlap": overlap, "issuer_aliases": aliases,
+        "issuer_cross_listing_sources": {issuer: cross_listings[issuer] for issuer in direct.keys() | indirect.keys()
+                                         if issuer in cross_listings},
         "issuer_country_weights": dict(sorted(country.items())),
         "issuer_country_unclassified_weight": 1 - cash - sum(country.values()),
         "sector_weights": dict(sector_totals),

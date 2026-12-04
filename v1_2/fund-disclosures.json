@@ -144,6 +144,29 @@
       }
     }
   },
+  "issuer_cross_listings": {
+    "CN:688235": {
+      "name": "百济神州",
+      "hk": "HK:06160",
+      "published": "2026-04-15",
+      "source": "https://static.cninfo.com.cn/finalpage/2026-04-15/1225104476.PDF#page=3",
+      "sha256": "5cbc37c5a0a6a7ae4b756efb1300e6d27180048f509553b04b19a6f4f27d99cb"
+    },
+    "CN:600276": {
+      "name": "恒瑞医药",
+      "hk": "HK:01276",
+      "published": "2026-03-26",
+      "source": "https://static.cninfo.com.cn/finalpage/2026-03-26/1225032585.PDF#page=5",
+      "sha256": "fae80e2d132f5b6f2bfbb8bcdfd40e1267edb91d689389d63c8e291b0856ace6"
+    },
+    "CN:600196": {
+      "name": "复星医药",
+      "hk": "HK:02196",
+      "published": "2026-04-21",
+      "source": "https://www1.hkexnews.hk/listedco/listconews/sehk/2026/0421/2026042100404.pdf#page=5",
+      "sha256": "f72fb201773337c65b72c984dc1c3ec4d5e1870a6ded0c6d5d596e6bb7cd6016"
+    }
+  },
   "sector_classification": {
     "source": "https://www.sec.gov/Archives/edgar/data/36405/000003640526000657/vg_500index.htm",
     "published": "2026-11-27",

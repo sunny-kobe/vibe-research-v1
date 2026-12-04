@@ -134,7 +134,15 @@ def scenario_result(case, themes, report, valuation_currency, unidentified_equit
             if issuer in issuer_shocks and issuer_shocks[issuer] != shock:
                 raise ValueError("CONFLICTING_THEME_SHOCKS")
             issuer_shocks[issuer] = shock
-    issuer_shocks.update({key: fraction(raw, -ONE) for key, raw in case.get("issuers", {}).items()})
+    aliases = report.get("issuer_aliases", {})
+    explicit = {}
+    for key, raw in case.get("issuers", {}).items():
+        issuer = aliases.get(key, key)
+        shock = fraction(raw, -ONE)
+        if issuer in explicit and explicit[issuer] != shock:
+            raise ValueError("CONFLICTING_ISSUER_SHOCKS")
+        explicit[issuer] = shock
+    issuer_shocks.update(explicit)
     return equity_scenario(case, report["issuers"], sector_shocks, issuer_shocks,
                            unidentified_equity, unexplained_assets)
 
@@ -152,6 +160,8 @@ def evaluate_policy(report, policy, *, valuation_currency=None, account_leverage
         if not isinstance(members, list) or not members or any(not isinstance(member, str) or not member
                                                                for member in members):
             raise ValueError("INVALID_RISK_THEME")
+    aliases = report.get("issuer_aliases", {})
+    themes = {name: sorted({aliases.get(member, member) for member in members}) for name, members in themes.items()}
     if valuation_currency is not None:
         valuation_currency = {name: fraction(weight) for name, weight in valuation_currency.items()}
         if sum(valuation_currency.values()) != ONE or set(valuation_currency) - CURRENCIES:

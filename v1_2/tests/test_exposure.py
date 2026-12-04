@@ -179,3 +179,27 @@ def test_semiannual_disclosed_stock_values_match_report_totals():
     ):
         weight = sum(row.weight for row in funds[symbol].holdings)
         assert abs(weight - Decimal(equity) / Decimal(nav)) < Decimal("1e-24")
+
+
+def test_reviewed_cross_listings_combine_issuer_exposure_at_the_valuation_date():
+    from v1_2.exposure import disclosure_report
+    from v1_2.risk_policy import evaluate_policy
+
+    weights = {"563360": ".4", "159915": ".4", "520500": ".2"}
+    report = disclosure_report(weights, date(2026, 10, 26))
+    pair = next(row for row in report["overlap"] if row["funds"] == ["520500", "563360"])
+    assert pair["common_issuers"] == 3
+    assert pair["known_overlap"].quantize(Decimal(".000001")) == Decimal(".008719")
+    beone = next(row for row in report["issuers"] if row["issuer"] == "CN:688235")
+    assert not any(row["issuer"] == "HK:06160" for row in report["issuers"])
+    assert report["issuer_cross_listing_sources"]["CN:688235"]["hk"] == "HK:06160"
+    direct = disclosure_report({"688235": ".50", "06160.HK": ".50"}, DAY)
+    assert direct["issuers"][0]["total_weight"] == Decimal(1)
+    early = disclosure_report({"688235": ".50", "06160.HK": ".50"}, date(2026, 4, 14))
+    assert early["issuer_aliases"].get("HK:06160") is None
+    policy = {"version": 1, "limits": {"theme_caps": {"beone": ".01"}},
+              "themes": {"beone": ["CN:688235", "HK:06160"]},
+              "scenarios": {"issuer": {"issuers": {"HK:06160": "-.1"}}}}
+    assessed = evaluate_policy(report, policy)
+    assert assessed["checks"][0]["observed"] == beone["total_weight"]
+    assert assessed["scenarios"][0]["observed_contribution"] == Decimal("-.1") * beone["total_weight"]
