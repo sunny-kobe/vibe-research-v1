@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from statistics import stdev
 from typing import Any, Dict
 
 import pandas as pd
@@ -43,7 +44,7 @@ ETF_UNIVERSE = {
     "QQQM": ("QQQM", "US", "QQQM"),
 }
 LEDGER_METRICS = ("total_return", "time_weighted_return", "xirr", "max_drawdown", "fees", "final_value",
-                  "max_capital_exposure", "average_capital_exposure")
+                  "max_capital_exposure", "average_capital_exposure", "annualized_volatility")
 STRATEGY_MODELS = {"buy_hold": "buy_hold", "monthly_dca": "monthly_external",
                    "staged": "six_batches", "prefunded": "prefunded", "ma200": "ma200"}
 
@@ -298,10 +299,12 @@ def us_distribution_adjusted_close(close, distributions):
 
 def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
                              instrument_type="etf", symbol=None, start=None, distributions=(),
-                             rules_override=None, slippage_ticks=0, ma_days=200):
+                             rules_override=None, slippage_ticks=0, ma_days=200, initial_etf_weight=1.0):
     full = df.sort_index()
     if full.empty or full.index.has_duplicates or not math.isfinite(cash_rate) or cash_rate <= -1:
         raise ValueError("invalid price series or cash rate")
+    if not 0 <= initial_etf_weight <= 1 or (model != "buy_hold" and initial_etf_weight != 1):
+        raise ValueError("partial initial ETF allocation requires buy_hold and a weight from zero to one")
     rows = full.loc[str(start):] if start is not None else full
     schedule = build_cash_flow_schedule(rows.index, model, amount)
     if not schedule:
@@ -347,6 +350,7 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
     distribution_reserve = 0.0
     equity, trades, blocked = [], [], []
     exposure_observations = []
+    daily_returns = []
     pending = 0.0
     holding_target = None
     last_day = None
@@ -371,7 +375,9 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
                 raise ArithmeticError("cannot issue units at nonpositive NAV")
             units += contribution / opening_nav
             cash += contribution
-        if model in {"buy_hold", "monthly_external", "six_batches"}:
+        if model == "buy_hold":
+            pending += contribution * initial_etf_weight
+        elif model in {"monthly_external", "six_batches"}:
             pending += contribution
         elif model == "prefunded":
             pending += -deploy.get(day, 0.0)
@@ -440,7 +446,10 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
         capital_exposure = gross_exposure / value if value > 0 else None
         if capital_exposure is not None:
             exposure_observations.append(capital_exposure)
+        previous_nav = nav
         nav = value / units
+        if previous_nav > 0:
+            daily_returns.append(nav / previous_nav - 1)
         high_water = max(high_water, nav)
         drawdown = min(drawdown, nav / high_water - 1)
         equity.append({"date": day.isoformat(), "cash": cash, "shares": shares, "close": closed,
@@ -462,6 +471,8 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
             "max_capital_exposure": max(exposure_observations, default=None),
             "average_capital_exposure": (sum(exposure_observations) / len(exposure_observations)
                                          if exposure_observations else None),
+            "annualized_volatility": (stdev(daily_returns) * math.sqrt(252)
+                                      if len(daily_returns) == len(equity) > 1 else None),
             "trades": trades, "equity": equity, "blocked": blocked,
             "status": "PARTIAL" if blocked else "PASS", "distribution_cash": distributions_ledger.paid,
             "distribution_currency": currency,
@@ -471,7 +482,7 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
 
 def simulate_cost_sensitivity(df, model, amount, market="US", *, instrument_type="etf",
                               symbol=None, start=None, distributions=(), scenarios=None,
-                              cash_rate=0.0, ma_days=200):
+                              cash_rate=0.0, ma_days=200, initial_etf_weight=1.0):
     """Run explicit fee and slippage scenarios through the same cash-flow ledger."""
     base = trading_rules(market, instrument_type, symbol)
     if scenarios is None:
@@ -507,6 +518,7 @@ def simulate_cost_sensitivity(df, model, amount, market="US", *, instrument_type
             df, model, amount, cash_rate=cash_rate, market=market,
             instrument_type=instrument_type, symbol=symbol, start=start,
             distributions=distributions, rules_override=rules, slippage_ticks=slippage, ma_days=ma_days,
+            initial_etf_weight=initial_etf_weight,
         )
         schedule = ledger.get("cash_flows", [])[:-1]
         if cash_flow_schedule is None:
@@ -620,7 +632,8 @@ def _git_commit() -> str | None:
 
 def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end: str = "2026-11-30",
                  cash: float = 100_000.0, out_root: Path | None = None, *,
-                 loader: MemoryLoader | None = None, ma_days=200, evaluate_costs=True) -> dict[str, Any]:
+                 loader: MemoryLoader | None = None, ma_days=200, evaluate_costs=True,
+                 initial_etf_weight=1.0) -> dict[str, Any]:
     code, market, label = ETF_UNIVERSE[symbol]
     out = Path(out_root or ROOT / "work" / "v1_1_backtests") / f"{symbol}-{strategy_key}"
     out.mkdir(parents=True, exist_ok=True)
@@ -654,7 +667,8 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
                                    "scope": "DECLARED_EVENTS_ONLY"}
     model = STRATEGY_MODELS[strategy_key]
     ledger = simulate_cash_flow_model(df, model, cash, market=market, symbol=symbol, start=start,
-                                      distributions=distributions, ma_days=ma_days)
+                                      distributions=distributions, ma_days=ma_days,
+                                      initial_etf_weight=initial_etf_weight)
     cost_sensitivity = None
     sensitivity_path = os.getenv("VIBE_COST_SENSITIVITY")
     if evaluate_costs and sensitivity_path:
@@ -668,6 +682,7 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
         cost_sensitivity = simulate_cost_sensitivity(
             df, model, cash, market=market, symbol=symbol, start=start,
             distributions=distributions, scenarios=scenarios, ma_days=ma_days,
+            initial_etf_weight=initial_etf_weight,
         )
         cost_sensitivity["scenario_sha256"] = hashlib.sha256(raw_scenarios).hexdigest()
     metrics = ledger_metrics(ledger)
@@ -677,13 +692,14 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
         "status": status, "reason": ledger.get("reason") or ("未核验历史实际参考价，无法撮合" if metrics is None else None),
         "metrics": metrics, "ledger": ledger, "provenance": asdict(loader.provenance[code]), "metadata": metadata,
         "cost_sensitivity": cost_sensitivity,
-        "run_card": {"engine_version": "V1.2-ledger-4", "code_commit": _git_commit(), "data_hash": metadata["data_hash"],
+        "run_card": {"engine_version": "V1.2-ledger-5", "code_commit": _git_commit(), "data_hash": metadata["data_hash"],
                      "evaluation_data_hash": _hash_frame(df),
                      "first_simulated_bar": ledger.get("equity", [{}])[0].get("date"),
                      "last_simulated_bar": ledger.get("equity", [{}])[-1].get("date"),
                      "start": start, "end": end, "amount": cash, "model": model,
                      "signal_price_basis": ledger.get("signal_price_basis"),
                      "ma_days": ma_days if model == "ma200" else None,
+                     "initial_etf_weight": initial_etf_weight if model == "buy_hold" else None,
                      "costs": asdict(trading_rules(market, "etf", symbol)),
                      "cash_distributions": distribution_source},
         "limitations": ["现金分红仅计入所附分派档案，拆合股、税费及分红再投资待核验", "佣金为示例费率",
@@ -776,9 +792,10 @@ def run_walk_forward(symbol, start, end, cash, out_root, *, train_bars=252, test
     if len(days) < train_bars + test_bars:
         raise ValueError("not enough observations for a full training and test window")
 
-    def run(folder, left, right, strategy, *, ma_days=200, evaluate_costs=True):
+    def run(folder, left, right, strategy, *, ma_days=200, evaluate_costs=True, initial_etf_weight=1.0):
         result = run_backtest(symbol, strategy, left, right, cash, folder, loader=loader,
-                              ma_days=ma_days, evaluate_costs=evaluate_costs)
+                              ma_days=ma_days, evaluate_costs=evaluate_costs,
+                              initial_etf_weight=initial_etf_weight)
         path = folder / f"{symbol}-{strategy}" / "result.json"
         summary = {key: result.get(key) for key in ("metrics", "status", "reason", "run_card", "cost_sensitivity")}
         summary["ledger_path"] = str(path.relative_to(out)) if "ledger" in result else None
@@ -814,12 +831,17 @@ def run_walk_forward(symbol, start, end, cash, out_root, *, train_bars=252, test
             continue
         selected = min(scores, key=lambda period: (-scores[period], period))
         window["selected_ma_days"] = selected
+        initial_weight = window["candidates"][str(selected)]["metrics"]["average_capital_exposure"]
         outcomes = {}
         for role, strategy, period in (("selected", "ma200", selected), ("fixed_ma200", "ma200", 200),
                                       ("buy_hold", "buy_hold", 200)):
             result, summary = run(folder / role, test_start, test_end, strategy, ma_days=period)
             outcomes[role] = result
             window["test"]["strategies"][role] = summary
+        result, summary = run(folder / "exposure_benchmark", test_start, test_end, "buy_hold",
+                              initial_etf_weight=initial_weight)
+        outcomes["exposure_benchmark"] = result
+        window["test"]["strategies"]["exposure_benchmark"] = summary
         benchmark = outcomes["buy_hold"]
         if not all(usable(result) for result in outcomes.values()):
             window["reason"] = "UNVERIFIED_TEST_EXECUTION"
@@ -836,16 +858,30 @@ def run_walk_forward(symbol, start, end, cash, out_root, *, train_bars=252, test
         window["status"] = "EVALUATED"
         window["test"]["selected_minus_buy_hold"] = (
             outcomes["selected"]["metrics"]["final_value"] - benchmark["metrics"]["final_value"])
+        selected_metrics = outcomes["selected"]["metrics"]
+        exposure_metrics = outcomes["exposure_benchmark"]["metrics"]
+        selected_vol = selected_metrics["annualized_volatility"]
+        exposure_vol = exposure_metrics["annualized_volatility"]
+        window["test"]["exposure_comparison"] = {
+            "initial_etf_weight": initial_weight,
+            "twr_difference": selected_metrics["time_weighted_return"] - exposure_metrics["time_weighted_return"],
+            "average_exposure_difference": (selected_metrics["average_capital_exposure"]
+                                            - exposure_metrics["average_capital_exposure"]),
+            "annualized_volatility_difference": (selected_vol - exposure_vol
+                                                  if selected_vol is not None and exposure_vol is not None else None),
+        }
     evaluated = sum(window["status"] == "EVALUATED" for window in windows)
     return {
         "symbol": symbol, "start": start, "end": end, "capital_per_window": cash,
         "train_bars": train_bars, "test_bars": test_bars, "candidate_ma_days": list(candidates),
         "selection": "MAX_TRAINING_TWR_THEN_SHORTEST_MA", "evaluated_windows": evaluated,
+        "exposure_benchmark": "BUY_HOLD_WITH_INITIAL_WEIGHT_FROM_SELECTED_TRAINING_AVERAGE_EXPOSURE",
         "source_data_hash": loader.metadata[code]["data_hash"],
         "remaining_bars": (len(days) - train_bars) % test_bars, "windows": windows,
         "limitations": [
             "历史滚动样本外模拟。每个测试窗口从现金重新开始，窗口收益不连乘。",
             "测试组投入相同金额，各自报告暴露。分派覆盖以档案为准。",
+            "部分仓位基准按训练期平均暴露设定初始配置，之后任其漂移。测试期暴露与波动可能不同。",
             "选参用基准成本。成本情景按已选参数在测试窗口独立重放。",
         ],
     }
