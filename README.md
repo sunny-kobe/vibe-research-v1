@@ -35,6 +35,15 @@ tail -f work/v1_2/monitor.log
 
 需要前台进程监察时运行 `./scripts/vibe supervise`。Supervisor 只在监控子进程退出或心跳超过阈值后重启，日历未核验和行情降级仍原样保留。默认最多连续重启 3 次，收到 SIGTERM 后会先停止子进程。可以用 `--max-runtime-seconds` 做有界恢复演练。
 
+需要登录后自动运行时，可以生成用户级服务配置。生成命令只输出文件，不安装或启用系统服务。
+
+```sh
+./scripts/vibe launchd-plist > /tmp/com.sunny-kobe.vibe-research-monitor.plist
+./scripts/vibe systemd-unit > /tmp/vibe-research-monitor.service
+```
+
+macOS 将 plist 复制到 `~/Library/LaunchAgents/` 后，用 `launchctl bootstrap gui/$(id -u) <plist>` 加载。Linux 将 service 文件复制到 `~/.config/systemd/user/` 后，用 `systemctl --user daemon-reload` 和 `systemctl --user enable --now vibe-research-monitor.service` 加载。停止和卸载前先读取服务状态，避免影响其他项目。服务模板默认 `VIBE_NOTIFY_CHANNEL=off`，正式通知仍需单独启用。
+
 盘中每轮重新获取报价，并在策略评估前复查新鲜度。已验证的完整 5 分钟窗口只可在同一标的、同一截止时间复用，复用记录标为 `REUSED`，策略证据的 `bar_round_id` 指向首次取到该窗口的运行。切换到新的截止点或进程重启后重新取数。新窗口取数失败时，策略保持 UNKNOWN。
 
 面板分别显示报价、分钟线和策略证据。数据源失败但备用数据通过同样校验时，行情仍可用。策略专有证据不足时，策略保持部分就绪。收盘集合竞价使用单独的时段状态。

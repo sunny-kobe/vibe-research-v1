@@ -73,6 +73,12 @@
 - `UNKNOWN`、`DEGRADED`、交易日历未核验和普通午休状态不触发重启，避免把业务证据缺口误判为进程故障。默认最多重启 3 次，默认启动宽限期 30 秒。
 - 本机实际有界演练启动了真实 Worker，3 秒到时后正常停止，未留下子进程。新增 supervisor 入口回归后，完整核心测试为 **142 passed、4 skipped**。长期后台运行、Linux systemd 和跨天自动监察仍未验收。
 
+### 2026-12-05 可持续服务配置迭代
+
+- 新增 `./scripts/vibe systemd-unit` 和 `./scripts/vibe launchd-plist`。两者根据当前仓库路径和 Python 运行时生成用户级服务配置，均启动本地 Supervisor，默认关闭通知并保留本地 SQLite、报告和日志路径。
+- 配置生成只输出文件，不修改 `launchctl`、systemd、系统权限或后台服务。新增 systemd 文本检查和 launchd plist XML 解析测试，确认包含运行路径、自动重启和 `VIBE_NOTIFY_CHANNEL=off`。
+- 这一步完成了可迁移的配置边界。完整核心测试当前为 **144 passed、4 skipped**。实际登录启动、Linux systemd 运行、跨天监察和迁移后的恢复仍未宣称通过。
+
 ## 模块、依赖和验收
 
 | ID | 模块 | 当前状态与缺口 | 依赖及完成证据 |
