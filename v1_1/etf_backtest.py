@@ -298,7 +298,7 @@ def us_distribution_adjusted_close(close, distributions):
 
 def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
                              instrument_type="etf", symbol=None, start=None, distributions=(),
-                             rules_override=None, slippage_ticks=0):
+                             rules_override=None, slippage_ticks=0, ma_days=200):
     full = df.sort_index()
     if full.empty or full.index.has_duplicates or not math.isfinite(cash_rate) or cash_rate <= -1:
         raise ValueError("invalid price series or cash rate")
@@ -324,6 +324,8 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
     distributions_ledger = DistributionLedger(distributions, set(rows.index.date), currency)
     signal_basis = None
     if model == "ma200":
+        if type(ma_days) is not int or ma_days < 2:
+            raise ValueError("moving-average period must be an integer of at least 2")
         signal_close = full.get("technical_close", full["close"])
         if market == "US":
             adjusted = us_distribution_adjusted_close(full["close"], distributions)
@@ -335,10 +337,11 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
                                 else "US_PROVIDED_TECHNICAL_CLOSE")
         else:
             signal_basis = "CN_TECHNICAL_CLOSE" if "technical_close" in full else "CN_RAW_CLOSE"
-        ma = signal_close.rolling(200, min_periods=200).mean()
+        ma = signal_close.rolling(ma_days, min_periods=ma_days).mean()
         trend = (signal_close > ma).where(ma.notna()).shift(1)
         if pd.isna(trend.loc[rows.index[0]]):
-            return {"model": model, "status": "NOT_VERIFIED", "reason": "MA200_WARMUP_MISSING",
+            reason = "MA200_WARMUP_MISSING" if ma_days == 200 else "MA_WARMUP_MISSING"
+            return {"model": model, "status": "NOT_VERIFIED", "reason": reason,
                     "signal_price_basis": signal_basis}
     cash = shares = fees = cash_yield = units = 0.0
     distribution_reserve = 0.0
@@ -468,7 +471,7 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
 
 def simulate_cost_sensitivity(df, model, amount, market="US", *, instrument_type="etf",
                               symbol=None, start=None, distributions=(), scenarios=None,
-                              cash_rate=0.0):
+                              cash_rate=0.0, ma_days=200):
     """Run explicit fee and slippage scenarios through the same cash-flow ledger."""
     base = trading_rules(market, instrument_type, symbol)
     if scenarios is None:
@@ -503,7 +506,7 @@ def simulate_cost_sensitivity(df, model, amount, market="US", *, instrument_type
         ledger = simulate_cash_flow_model(
             df, model, amount, cash_rate=cash_rate, market=market,
             instrument_type=instrument_type, symbol=symbol, start=start,
-            distributions=distributions, rules_override=rules, slippage_ticks=slippage,
+            distributions=distributions, rules_override=rules, slippage_ticks=slippage, ma_days=ma_days,
         )
         schedule = ledger.get("cash_flows", [])[:-1]
         if cash_flow_schedule is None:
@@ -617,14 +620,18 @@ def _git_commit() -> str | None:
 
 def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end: str = "2026-11-30",
                  cash: float = 100_000.0, out_root: Path | None = None, *,
-                 loader: MemoryLoader | None = None) -> dict[str, Any]:
+                 loader: MemoryLoader | None = None, ma_days=200, evaluate_costs=True) -> dict[str, Any]:
     code, market, label = ETF_UNIVERSE[symbol]
     out = Path(out_root or ROOT / "work" / "v1_1_backtests") / f"{symbol}-{strategy_key}"
     out.mkdir(parents=True, exist_ok=True)
     base = {"symbol": symbol, "label": label, "code": code, "market": market, "strategy": strategy_key}
     if strategy_key in {"valuation_percentile", "valuation_trend"}:
         return base | {"status": "NOT_VERIFIED", "reason": "缺少 ETF 历史估值序列"}
-    history_start = (pd.Timestamp(start) - pd.Timedelta(days=450)).date().isoformat() if strategy_key == "ma200" else start
+    history_start = start
+    if strategy_key == "ma200":
+        if type(ma_days) is not int or ma_days < 2:
+            raise ValueError("moving-average period must be an integer of at least 2")
+        history_start = (date.fromisoformat(start) - timedelta(days=max(450, ma_days * 2 + 30))).isoformat()
     loader = loader or MemoryLoader(out / "data", {"start": history_start, "end": end})
     df = loader.fetch([code], history_start, end).get(code)
     if df is None or df.loc[start:end].empty:
@@ -647,10 +654,10 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
                                    "scope": "DECLARED_EVENTS_ONLY"}
     model = STRATEGY_MODELS[strategy_key]
     ledger = simulate_cash_flow_model(df, model, cash, market=market, symbol=symbol, start=start,
-                                      distributions=distributions)
+                                      distributions=distributions, ma_days=ma_days)
     cost_sensitivity = None
     sensitivity_path = os.getenv("VIBE_COST_SENSITIVITY")
-    if sensitivity_path:
+    if evaluate_costs and sensitivity_path:
         path = Path(sensitivity_path)
         if path.is_symlink() or not path.is_file():
             raise ValueError("COST_SENSITIVITY_ARCHIVE_PATH_INVALID")
@@ -660,7 +667,7 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
             raise ValueError("cost scenario file must contain a JSON array")
         cost_sensitivity = simulate_cost_sensitivity(
             df, model, cash, market=market, symbol=symbol, start=start,
-            distributions=distributions, scenarios=scenarios,
+            distributions=distributions, scenarios=scenarios, ma_days=ma_days,
         )
         cost_sensitivity["scenario_sha256"] = hashlib.sha256(raw_scenarios).hexdigest()
     metrics = ledger_metrics(ledger)
@@ -676,6 +683,7 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
                      "last_simulated_bar": ledger.get("equity", [{}])[-1].get("date"),
                      "start": start, "end": end, "amount": cash, "model": model,
                      "signal_price_basis": ledger.get("signal_price_basis"),
+                     "ma_days": ma_days if model == "ma200" else None,
                      "costs": asdict(trading_rules(market, "etf", symbol)),
                      "cash_distributions": distribution_source},
         "limitations": ["现金分红仅计入所附分派档案，拆合股、税费及分红再投资待核验", "佣金为示例费率",
@@ -741,11 +749,118 @@ def run_ma200_holdout(symbol, start, holdout_start, end, cash, out_root, *, load
             ]}
 
 
+def run_walk_forward(symbol, start, end, cash, out_root, *, train_bars=252, test_bars=126,
+                     candidates=(20, 60, 120, 200), loader=None):
+    """Choose an MA period on each trailing window, then evaluate the next window."""
+    first, last = date.fromisoformat(start), date.fromisoformat(end)
+    if not first < last or not math.isfinite(cash) or cash <= 0:
+        raise ValueError("walk-forward requires an ordered date range and positive capital")
+    if any(type(n) is not int or n < 2 for n in (train_bars, test_bars)):
+        raise ValueError("training and test windows must have at least two observations")
+    candidates = tuple(candidates)
+    if not candidates or any(type(n) is not int or n < 2 for n in candidates):
+        raise ValueError("provide one or more MA periods of at least two observations")
+    if len(set(candidates)) != len(candidates):
+        raise ValueError("MA periods must be unique")
+    candidates = tuple(sorted(candidates))
+    code, _, _ = ETF_UNIVERSE[symbol]
+    out = Path(out_root)
+    warmup = (first - timedelta(days=max(450, max(candidates) * 2 + 30))).isoformat()
+    loader = loader or MemoryLoader(out / "data", {"start": warmup, "end": end})
+    frame = loader.fetch([code], warmup, end).get(code)
+    if frame is None:
+        raise ValueError(loader.failures.get(code) or "walk-forward prices unavailable")
+    days = frame.loc[start:end].index
+    if not days.is_monotonic_increasing or days.has_duplicates:
+        raise ValueError("walk-forward requires strictly increasing trading dates")
+    if len(days) < train_bars + test_bars:
+        raise ValueError("not enough observations for a full training and test window")
+
+    def run(folder, left, right, strategy, *, ma_days=200, evaluate_costs=True):
+        result = run_backtest(symbol, strategy, left, right, cash, folder, loader=loader,
+                              ma_days=ma_days, evaluate_costs=evaluate_costs)
+        path = folder / f"{symbol}-{strategy}" / "result.json"
+        summary = {key: result.get(key) for key in ("metrics", "status", "reason", "run_card", "cost_sensitivity")}
+        summary["ledger_path"] = str(path.relative_to(out)) if "ledger" in result else None
+        return result, summary
+
+    def usable(result):
+        return result.get("metrics") is not None and result["ledger"]["status"] == "PASS"
+
+    windows = []
+    for pivot in range(train_bars, len(days) - test_bars + 1, test_bars):
+        train_start, train_end, test_start, test_end = (
+            days[i].date().isoformat() for i in (pivot - train_bars, pivot - 1, pivot, pivot + test_bars - 1))
+        folder = out / f"test-{test_start}"
+        window = {"training": {"start": train_start, "end": train_end},
+                  "test": {"start": test_start, "end": test_end, "strategies": {}},
+                  "candidates": {}, "selected_ma_days": None, "status": "NOT_VERIFIED"}
+        windows.append(window)
+        scores = {}
+        for period in candidates:
+            result, summary = run(folder / "train" / str(period), train_start, train_end, "ma200",
+                                  ma_days=period, evaluate_costs=False)
+            window["candidates"][str(period)] = summary
+            if usable(result):
+                score = result["metrics"]["time_weighted_return"]
+                if math.isfinite(score):
+                    scores[period] = score
+        if len(scores) != len(candidates):
+            window["reason"] = "INCOMPLETE_TRAINING_CANDIDATES"
+            continue
+        archive = window["candidates"][str(candidates[0])]["run_card"]["cash_distributions"]
+        if any(row["run_card"]["cash_distributions"] != archive for row in window["candidates"].values()):
+            window["reason"] = "INCONSISTENT_TRAINING_INPUTS"
+            continue
+        selected = min(scores, key=lambda period: (-scores[period], period))
+        window["selected_ma_days"] = selected
+        outcomes = {}
+        for role, strategy, period in (("selected", "ma200", selected), ("fixed_ma200", "ma200", 200),
+                                      ("buy_hold", "buy_hold", 200)):
+            result, summary = run(folder / role, test_start, test_end, strategy, ma_days=period)
+            outcomes[role] = result
+            window["test"]["strategies"][role] = summary
+        benchmark = outcomes["buy_hold"]
+        if not all(usable(result) for result in outcomes.values()):
+            window["reason"] = "UNVERIFIED_TEST_EXECUTION"
+            continue
+        if not all(
+            result["ledger"]["cash_flows"][:-1] == benchmark["ledger"]["cash_flows"][:-1]
+            and result["run_card"]["cash_distributions"] == archive
+            and result["run_card"]["first_simulated_bar"] == test_start
+            and result["run_card"]["last_simulated_bar"] == test_end
+            for result in outcomes.values()
+        ):
+            window["reason"] = "INCONSISTENT_TEST_INPUTS"
+            continue
+        window["status"] = "EVALUATED"
+        window["test"]["selected_minus_buy_hold"] = (
+            outcomes["selected"]["metrics"]["final_value"] - benchmark["metrics"]["final_value"])
+    evaluated = sum(window["status"] == "EVALUATED" for window in windows)
+    return {
+        "symbol": symbol, "start": start, "end": end, "capital_per_window": cash,
+        "train_bars": train_bars, "test_bars": test_bars, "candidate_ma_days": list(candidates),
+        "selection": "MAX_TRAINING_TWR_THEN_SHORTEST_MA", "evaluated_windows": evaluated,
+        "source_data_hash": loader.metadata[code]["data_hash"],
+        "remaining_bars": (len(days) - train_bars) % test_bars, "windows": windows,
+        "limitations": [
+            "历史滚动样本外模拟。每个测试窗口从现金重新开始，窗口收益不连乘。",
+            "测试组投入相同金额，各自报告暴露。分派覆盖以档案为准。",
+            "选参用基准成本。成本情景按已选参数在测试窗口独立重放。",
+        ],
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("symbols", nargs="?", default="159915,512480,VOO,QQQM")
     parser.add_argument("--start", default="2024-04-01")
-    parser.add_argument("--holdout-start")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--holdout-start")
+    mode.add_argument("--walk-forward", action="store_true")
+    parser.add_argument("--train-bars", type=int, default=252)
+    parser.add_argument("--test-bars", type=int, default=126)
+    parser.add_argument("--ma-days", type=int, nargs="+", default=[20, 60, 120, 200])
     parser.add_argument("--end", default="2026-11-30")
     parser.add_argument("--cash", type=float, default=100_000)
     parser.add_argument("--output", type=Path)
@@ -753,6 +868,19 @@ def main():
     symbols = args.symbols.split(",")
     if any(symbol not in ETF_UNIVERSE for symbol in symbols):
         parser.error("unknown ETF symbol")
+    if args.walk_forward:
+        if len(symbols) != 1 or args.output is None:
+            parser.error("walk-forward requires one symbol and --output")
+        try:
+            report = run_walk_forward(symbols[0], args.start, args.end, args.cash, args.output,
+                                      train_bars=args.train_bars, test_bars=args.test_bars,
+                                      candidates=args.ma_days)
+        except ValueError as exc:
+            parser.error(str(exc))
+        payload = json.dumps(report, ensure_ascii=False, indent=2, default=str) + "\n"
+        (args.output / "walk-forward.json").write_text(payload, encoding="utf-8")
+        print(payload, end="")
+        return
     if args.holdout_start:
         if len(symbols) != 1 or args.output is None:
             parser.error("holdout requires one symbol and --output")
@@ -765,7 +893,7 @@ def main():
         print(payload, end="")
         return
     if (args.start, args.end, args.cash) != ("2024-04-01", "2026-11-30", 100_000):
-        parser.error("--start, --end and --cash require --holdout-start")
+        parser.error("--start, --end and --cash require --holdout-start or --walk-forward")
     strategies = ["buy_hold", "monthly_dca", "staged", "prefunded", "ma200", "valuation_percentile", "valuation_trend"]
     print(json.dumps(run_matrix(symbols, strategies, args.output), ensure_ascii=False, indent=2, default=str))
 
