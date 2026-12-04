@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
-from .calendar import HK, sessions
+from .calendar import HK, phase, sessions
 from .hk_sources import HSIDI_VALUES_URL
 from .market import QUOTE_LINE, read
 
@@ -59,34 +59,101 @@ def parse_constituents(pdf, day):
     return members
 
 
-def closing_breadth(raw, members, close_at, observed_at):
-    timestamps, changes = {}, {}
+def member_quotes(raw, members):
+    quotes = {}
     for symbol, line in QUOTE_LINE.findall(raw):
         if symbol not in members:
             continue
-        if symbol in timestamps:
-            raise ValueError(f"HK_CLOSE_DUPLICATE:{symbol}")
+        if symbol in quotes:
+            raise ValueError(f"HK_MEMBER_DUPLICATE:{symbol}")
         fields = line.split("~")
         if fields[0] != "100" or fields[2] != symbol[2:] or fields[75] != "HKD":
-            raise ValueError(f"HK_CLOSE_IDENTITY:{symbol}")
+            raise ValueError(f"HK_MEMBER_IDENTITY:{symbol}")
         stamp = datetime.strptime(fields[30], "%Y/%m/%d %H:%M:%S").replace(tzinfo=HK)
+        try:
+            price, reference, change = map(Decimal, (fields[3], fields[4], fields[32]))
+        except InvalidOperation as exc:
+            raise ValueError(f"HK_MEMBER_NUMERIC:{symbol}") from exc
+        if (not all(value.is_finite() for value in (price, reference, change)) or min(price, reference) <= 0
+                or abs((price / reference - 1) * 100 - change) > Decimal(".015")):
+            raise ValueError(f"HK_MEMBER_NUMERIC:{symbol}")
+        quotes[symbol] = stamp, price, reference, change
+    if not members or set(quotes) != set(members):
+        raise ValueError(f"HK_MEMBER_COVERAGE:{len(quotes)}/{len(members)}")
+    return quotes
+
+
+def count_breadth(changes, timestamps):
+    advancing = sum(change > 0 for change in changes)
+    declining = sum(change < 0 for change in changes)
+    return {"advancing": advancing, "declining": declining, "unchanged": len(changes) - advancing - declining,
+            "total": len(changes), "first_quote_at": min(timestamps).isoformat(),
+            "last_quote_at": max(timestamps).isoformat()}
+
+
+def closing_breadth(raw, members, close_at, observed_at):
+    timestamps, changes = [], []
+    for symbol, (stamp, close, _, change) in member_quotes(raw, members).items():
         if not close_at <= stamp <= min(observed_at, close_at + CLOSE_WINDOW):
             raise ValueError(f"HK_CLOSE_TIMESTAMP:{symbol}")
-        close, reference, change = map(Decimal, (fields[3], fields[4], fields[32]))
         expected_close, expected_change, _ = members[symbol]
-        if (not all(value.is_finite() for value in (close, reference, change)) or reference <= 0
-                or close != expected_close or abs(change - expected_change) > Decimal(".01")
-                or (change > 0, change < 0) != (expected_change > 0, expected_change < 0)
-                or abs((close / reference - 1) * 100 - change) > Decimal(".015")):
+        if (close != expected_close or abs(change - expected_change) > Decimal(".01")
+                or (change > 0, change < 0) != (expected_change > 0, expected_change < 0)):
             raise ValueError(f"HK_CLOSE_REPORT_MISMATCH:{symbol}")
-        timestamps[symbol], changes[symbol] = stamp, expected_change
-    if set(timestamps) != set(members):
-        raise ValueError(f"HK_CLOSE_MEMBER_COVERAGE:{len(timestamps)}/{len(members)}")
-    advancing = sum(change > 0 for change in changes.values())
-    declining = sum(change < 0 for change in changes.values())
-    return {"advancing": advancing, "declining": declining, "unchanged": len(changes) - advancing - declining,
-            "total": len(changes), "first_quote_at": min(timestamps.values()).isoformat(),
-            "last_quote_at": max(timestamps.values()).isoformat()}
+        timestamps.append(stamp)
+        changes.append(expected_change)
+    return count_breadth(changes, timestamps)
+
+
+def fetch_live_roster(day, capture):
+    raw = read(REPORTS_URL)
+    capture(raw.decode())
+    source = report_url(raw, day)
+    pdf = read(source)
+    audit = json.dumps({"source": source, "pdf_base64": b64encode(pdf).decode("ascii")})
+    capture(audit)
+    try:
+        members = parse_constituents(pdf, day)
+    except (PyPdfError, InvalidOperation) as exc:
+        raise ValueError("HSIDI_CONSTITUENT_REPORT_INVALID") from exc
+    return {"date": day.isoformat(), "source": source, "sha256": sha256(pdf).hexdigest(),
+            "members": members}, audit
+
+
+def fetch_live_members(roster, capture):
+    source = QUOTE_URL + ",".join(sorted(roster["members"]))
+    raw = read(source).decode("gb18030")
+    capture(raw)
+    return (source, member_quotes(raw, roster["members"])), raw
+
+
+def live_breadth(snapshot, roster, cutoff, now, max_age, previous):
+    source, quotes = snapshot
+    if phase(now, "HK") != "IN_SESSION":
+        raise ValueError("HK_CONTINUOUS_SESSION_REQUIRED")
+    timestamps, changes = [], []
+    earliest = max(cutoff, now - timedelta(seconds=max_age))
+    next_window = cutoff + timedelta(minutes=5)
+    for symbol, (stamp, price, reference, _) in quotes.items():
+        if not earliest <= stamp <= now or stamp >= next_window or phase(stamp, "HK") != "IN_SESSION":
+            raise ValueError(f"HK_LIVE_TIMESTAMP:{symbol}")
+        if reference != roster["members"][symbol][0]:
+            raise ValueError(f"HK_LIVE_REFERENCE_MISMATCH:{symbol}")
+        timestamps.append(stamp)
+        changes.append(price - reference)
+    result = count_breadth(changes, timestamps)
+    baseline = None
+    target = (cutoff.astimezone(HK) - timedelta(minutes=5)).isoformat()
+    if previous.get("status") == "PASS" and previous.get("roster_sha256") == roster["sha256"]:
+        if previous["bar_end"] == target and datetime.fromisoformat(previous["last_quote_at"]) < cutoff:
+            baseline = previous["advancing"]
+        elif previous["bar_end"] == cutoff.astimezone(HK).isoformat():
+            baseline = previous["previous_advancing"]
+    return result | {"status": "PASS", "as_of": result["first_quote_at"],
+                     "bar_end": cutoff.astimezone(HK).isoformat(), "source_ref": source,
+                     "roster_date": roster["date"], "roster_source": roster["source"],
+                     "roster_sha256": roster["sha256"], "previous_advancing": baseline,
+                     "improving": result["advancing"] > baseline if baseline is not None else None}
 
 
 def fetch_close_breadth(day, now, attempts):

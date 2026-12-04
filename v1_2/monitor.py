@@ -16,11 +16,11 @@ from threading import Event
 from time import monotonic, sleep
 from uuid import uuid4
 
-from .calendar import CN, coverage, latest_complete_end, phase, previous_trading_day, sessions
+from .calendar import CN, HK, coverage, latest_complete_end, phase, previous_trading_day, sessions
 from .daily_trend import evaluate_daily_trend
 from .market import (Quote, complete_bars, eastmoney_bars, eastmoney_quote, final_daily_bar,
                      quote_quality, tencent_bars, tencent_quotes)
-from .hk_breadth import fetch_close_breadth
+from .hk_breadth import fetch_close_breadth, fetch_live_members, fetch_live_roster, live_breadth
 from .hk_sources import fetch_hk_context
 from .review_agenda import scan_archive, sync_local_events
 from .state import connect, drain, encode, queue, read_summary, send
@@ -74,6 +74,7 @@ class Monitor:
         self.config_id = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
         self.backoff = {}
         self.completed_windows = {}
+        self.hk_roster = None
         self.stock_api = os.getenv("VIBE_STOCK_API_BIN")
         self.holdings_view = holdings_view
         self.accounts_snapshot = accounts_snapshot
@@ -185,6 +186,41 @@ class Monitor:
                 return result, source
         return None, None
 
+    def collect_hk(self, cutoff, previous, attempts):
+        max_age = self.params["quote_max_age_seconds"]
+        def clock():
+            return datetime.now(timezone.utc)
+
+        now = clock()
+        day = now.astimezone(HK).date()
+        if coverage(day, "HK")["status"] == "NOT_VERIFIED":
+            return {"session": None}, None
+        context, source_attempts = fetch_hk_context(now, max_age, clock)
+        attempts.extend(source_attempts)
+        if context["session"] != "IN_SESSION" or not any(
+            spec.get("hk_index") == "HSIDI" for spec in self.universe.values()
+        ):
+            return context, None
+        try:
+            prior = previous_trading_day(day, "HK")
+        except ValueError:
+            return context, {"status": "UNKNOWN", "reason": "HK_ROSTER_DATE_NOT_VERIFIED"}
+        if self.hk_roster is None or self.hk_roster["date"] != prior.isoformat():
+            self.hk_roster = self.source("hk:hsidi_live_roster", "hsi-official",
+                                         lambda capture: fetch_live_roster(prior, capture), lambda value: value,
+                                         attempts)
+        if self.hk_roster is None:
+            return context, {"status": "UNKNOWN", "reason": attempts[-1]["reason"]}
+        earlier = previous.get("hk_live_breadth", {}) if previous.get("config_sha256") == self.config_id else {}
+        breadth = self.source("hk:hsidi_live_quotes", "tencent",
+                              lambda capture: fetch_live_members(self.hk_roster, capture),
+                              lambda quotes: live_breadth(quotes, self.hk_roster, cutoff, clock(), max_age, earlier),
+                              attempts)
+        if breadth is None:
+            return context, {"status": "UNKNOWN", "reason": attempts[-1]["reason"]}
+        context["breadth"] = breadth
+        return context, breadth
+
     def acquire(self, end):
         now = datetime.now(timezone.utc)
         with closing(connect(self.db_path)) as db:
@@ -245,6 +281,11 @@ class Monitor:
                                 completed_windows[key] = cutoff, bars, source, source_round
                             attempts.extend(local_attempts)
 
+            hk_context = hk_live = None
+            if cutoff and any(spec.get("hk_evidence_required") and spec["role"] != "watch"
+                              for spec in self.universe.values()):
+                hk_context, hk_live = self.collect_hk(cutoff, previous, attempts)
+
             stamp = datetime.now(timezone.utc)
             final_day = stamp.astimezone(CN).date()
             final_phase = market_state(stamp)
@@ -262,6 +303,7 @@ class Monitor:
                 cutoff = None
                 intraday = {}
                 completed_windows = {}
+                hk_context = hk_live = None
             if status == "IN_SESSION":
                 for key, packet in list(quotes.items()):
                     valid = quote_quality(packet["quote"], key, stamp, self.params["quote_max_age_seconds"],
@@ -300,11 +342,7 @@ class Monitor:
                                    else None)
                 evaluated_at = stamp
                 quote_gate = quote is not None and quote.at >= cutoff
-                hk = None
-                if spec.get("hk_evidence_required"):
-                    hk, hk_attempts = fetch_hk_context(
-                        evaluated_at, self.params["quote_max_age_seconds"])
-                    attempts.extend(hk_attempts)
+                hk = hk_context if spec.get("hk_evidence_required") else None
                 stages = evaluate(code, bars or [], quote, "PASS" if quote_gate else "UNKNOWN",
                                   peers, self.config, evaluated_at, self.ledger, hk, prior_bars, self.holdings_view,
                                   self.accounts_snapshot)
@@ -367,6 +405,8 @@ class Monitor:
                       "attempts": [{k: v for k, v in item.items() if k != "raw"} for item in attempts]}
             if hk_close is not None:
                 report["hk_close_breadth"] = hk_close
+            if hk_live is not None:
+                report["hk_live_breadth"] = hk_live
             if self.decision_archive is not None:
                 agenda = scan_archive(self.decision_archive, stamp)
                 sync_local_events(db, agenda, stamp)

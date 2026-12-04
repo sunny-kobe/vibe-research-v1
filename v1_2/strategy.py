@@ -16,7 +16,7 @@ def validate_hk_context(context, quote, now, params):
     """Validate timestamped Hong Kong evidence without accepting placeholders."""
     missing = []
     if not isinstance(context, dict):
-        return {"status": "UNKNOWN", "missing": ["HK_CONTEXT"]}
+        return {"status": "UNKNOWN", "missing": ["HK_CONTEXT"], "participation": False}
 
     session = context.get("session")
     if session not in {"IN_SESSION", "LUNCH", "CLOSED", "PRE_OPEN"}:

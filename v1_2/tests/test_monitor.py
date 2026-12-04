@@ -608,3 +608,46 @@ def test_retry_finishing_after_boundary_does_not_report_false_outage(tmp_path, m
     assert report["results"]["159915"]["stages"]["S1-A"]["status"] == "UNKNOWN"
     with closing(connect(service.db_path)) as db:
         assert db.execute("SELECT count(*) FROM outbox").fetchone() == (0,)
+
+
+def test_hsidi_worker_restarts_comparison_from_last_persisted_window(tmp_path, monkeypatch):
+    from decimal import Decimal
+
+    stamp = datetime(2026, 12, 4, 10, 0, 20, tzinfo=CN)
+    symbol = "hk00013"
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return stamp.astimezone(tz)
+
+    monkeypatch.setattr("v1_2.monitor.datetime", Frozen)
+    monkeypatch.setattr("v1_2.monitor.fetch_hk_context",
+                        lambda *_: ({"session": "IN_SESSION", "breadth": None}, []))
+    monkeypatch.setattr(Monitor, "quotes", lambda *_: {})
+    monkeypatch.setattr(Monitor, "bars", lambda *_: (None, None))
+
+    def roster(prior, capture):
+        assert prior.isoformat() == "2026-12-03"
+        return {"date": str(prior), "source": "fixture", "sha256": "fixture-hash",
+                "members": {symbol: (Decimal(10),)}}, "roster document"
+
+    def quotes(_, capture):
+        price = Decimal(9 if stamp.minute == 0 else 11)
+        return ("fixture", {symbol: (stamp, price, Decimal(10), (price - 10) * 10)}), "quote body"
+
+    monkeypatch.setattr("v1_2.monitor.fetch_live_roster", roster)
+    monkeypatch.setattr("v1_2.monitor.fetch_live_members", quotes)
+    cfg = load_config()
+    cfg["universe"] = {"520500": cfg["universe"]["520500"]}
+    paths = (tmp_path / "monitor.db", tmp_path / "private.json", tmp_path / "report.json")
+    first = Monitor(cfg, *paths).acquire(False)
+    assert first["hk_live_breadth"]["improving"] is None
+    stamp += timedelta(minutes=5)
+    second = Monitor(cfg, *paths).acquire(False)
+    assert second["hk_live_breadth"]["improving"] is True
+    stage = second["results"]["520500"]["stages"]["S1-A"]
+    assert stage["status"] == "UNKNOWN" and "HK_IOPV_EVIDENCE" in stage["missing"]
+    with closing(connect(paths[0])) as db:
+        assert db.execute("SELECT COUNT(*) FROM outbox").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM attempts WHERE scope='hk:hsidi_live_quotes' AND raw IS NOT NULL").fetchone() == (2,)
