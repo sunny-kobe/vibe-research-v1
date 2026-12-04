@@ -19,12 +19,21 @@
     th { color: #aab4ba; font-weight: 600; }
     code { color: #b8d5ff; }
     .muted { color: #859198; }
+    .card-header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+    .card-header button { color: inherit; font: inherit; padding: 4px 10px; border: 1px solid #58636a; border-radius: 6px; background: #252c30; }
+    .market-card { margin-bottom: 14px; }
+    .table-scroll { overflow-x: auto; }
+    .table-scroll td { white-space: nowrap; }
   </style>
 </head>
 <body>
 <main>
   <h1>Vibe-Research V1.2</h1>
   <p id="meta">读取本地研究报告</p>
+  <section class="card market-card">
+    <div class="card-header"><h2>市场概况</h2><button type="button" id="refresh-market">刷新行情</button></div>
+    <div id="market" aria-live="polite">读取中</div>
+  </section>
   <section class="card"><h2>实时监控</h2><div id="monitor">读取中</div></section>
   <section class="grid" id="cards"></section>
   <section class="card"><h2>ETF 回测</h2><div id="backtests" class="muted">读取中</div></section>
@@ -52,6 +61,29 @@ function render(id, html) {
   const node = select(id);
   node.innerHTML = html;
   node.dataset.ready = 'true';
+}
+async function refreshMarket() {
+  const button = select('refresh-market');
+  button.disabled = true;
+  try {
+    const snapshot = await get('/api/market/overview');
+    const indices = rows(snapshot?.indices);
+    if (!indices.length) throw new Error('市场行情不可用');
+    const labels = { RECENT: '近期快照', EARLIER: '较早快照', STALE: '已过期', UNKNOWN: '缺少有效行情' };
+    const data = indices.map(row => [
+      row.label, Number.isFinite(row.price) ? decimal(row.price) : '—',
+      Number.isFinite(row.change_pct) ? (row.change_pct > 0 ? '+' : '') + decimal(row.change_pct) + '%' : '—',
+      row.quote_time ? row.quote_time.replace('T', ' ') : '—',
+      labels[row.status] || labels.UNKNOWN,
+    ]);
+    render('market', '<p>来源 腾讯行情 · 获取时间 ' + esc(snapshot.received_at) +
+      '</p><div class="table-scroll" role="region" aria-label="指数行情" tabindex="0">' +
+      table(['指数', '点位', '较昨收', '供应商时间', '获取时状态'], data) + '</div>');
+  } catch {
+    render('market', '市场行情暂不可用');
+  } finally {
+    button.disabled = false;
+  }
 }
 async function research() {
   const pointer = await get('../outputs/v1_1/latest.json');
@@ -139,6 +171,8 @@ research().catch(error => {
   for (const id of ['cards', 'backtests', 'shadow', 'risk']) render(id, unknown);
 });
 const refreshMonitor = () => monitoring().catch(() => render('monitor', unknown));
+select('refresh-market').addEventListener('click', refreshMarket);
+refreshMarket();
 refreshMonitor();
 setInterval(refreshMonitor, 45000);
 </script>

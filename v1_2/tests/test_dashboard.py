@@ -52,7 +52,13 @@ def get_json(http, path):
         return json.loads(response.read())
 
 
-def test_dashboard_chromium_and_missing_fields(tmp_path):
+def test_dashboard_chromium_and_missing_fields(tmp_path, monkeypatch):
+    reply = {"received_at": "2026-12-05T02:00:00+08:00", "indices": [
+        {"label": "沪深300", "price": 4000.25, "change_pct": 1.25,
+         "quote_time": "2026-12-04T16:00:00+08:00", "status": "EARLIER"},
+        {"label": "恒生指数", "price": None, "change_pct": None, "status": "UNKNOWN"},
+    ]}
+    monkeypatch.setattr("v1_2.dashboard.market_overview", lambda: reply)
     html = tmp_path / "v1_1" / "dashboard.html"
     html.parent.mkdir()
     copyfile(ROOT / "v1_1/dashboard.html", html)
@@ -82,6 +88,22 @@ def test_dashboard_chromium_and_missing_fields(tmp_path):
                              "overdue": 2, "upcoming": 3, "invalid": 1},
     })
     with browser_page(tmp_path) as page:
+        market = page.locator("#market[data-ready=true]")
+        market.wait_for()
+        assert "4000.25" in market.get_by_role("row").filter(has_text="沪深300").inner_text()
+        assert "+1.25%" in market.inner_text()
+        assert "2026-12-04 16:00:00+08:00" in market.inner_text()
+        assert "缺少有效行情" in market.get_by_role("row").filter(has_text="恒生指数").inner_text()
+        page.set_viewport_size({"width": 390, "height": 844})
+        geometry = market.locator(".table-scroll").evaluate(
+            "node => [node.getBoundingClientRect().right, innerWidth, node.clientWidth, node.scrollWidth]"
+        )
+        assert 0 < geometry[0] <= geometry[1]
+        assert 0 < geometry[2] < geometry[3]
+        reply["indices"][1].update(price=21123.45, status="RECENT")
+        with page.expect_response(lambda response: response.url.endswith("/api/market/overview")):
+            page.get_by_role("button", name="刷新行情").click()
+        market.get_by_text("21123.45", exact=True).wait_for()
         assert "current · 版本 1.2" in page.locator("#meta").inner_text()
         assert "monitor-fixture" in page.locator("#monitor").inner_text()
         assert "2026-12-01T16:15:00+08:00" in page.locator("#monitor").inner_text()
@@ -173,6 +195,10 @@ def test_dashboard_chromium_real_latest_pointers():
     audit = json.loads((ROOT / "outputs/v1_1" / pointer["summary_path"]).read_text())
     risk = json.loads((ROOT / "outputs/v1_1" / audit["risk"]["path"]).read_text())
     with browser_page(ROOT) as page:
+        market = page.locator("#market[data-ready=true]")
+        market.wait_for()
+        assert market.get_by_role("row").count() == 7
+        assert market.get_by_text("缺少有效行情").count() < 6
         assert pointer["run_id"] in page.locator("#meta").inner_text()
         assert latest["run_id"] in page.locator("#monitor").inner_text()
         assert latest["latest_valid_quote_at"] in page.locator("#monitor").inner_text()

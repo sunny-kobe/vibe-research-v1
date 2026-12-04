@@ -9,6 +9,7 @@ import re
 import sqlite3
 from urllib.parse import urlsplit
 
+from .market_overview import market_overview
 from .monitor import health_snapshot
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,7 +17,7 @@ AUDIT_PATH = re.compile(r"/outputs/v1_1/runs/[A-Za-z0-9_-]+/(?:summary\.json|"
                         r"backtests/matrix\.json|shadow/shadow-report\.json|risk/reference-risk\.json)")
 FILES = {"/v1_1/dashboard.html", "/outputs/v1_1/latest.json", "/outputs/v1_2/latest.json"}
 API_PATHS = {"/api/monitor/status", "/api/monitor/signals", "/api/monitor/alerts",
-             "/api/monitor/reviews", "/api/reference-risk"}
+             "/api/monitor/reviews", "/api/reference-risk", "/api/market/overview"}
 
 
 def read_json(path):
@@ -164,6 +165,8 @@ def public_risk_summary(root):
 
 
 def api_response(path, root, db_path):
+    if path == "/api/market/overview":
+        return market_overview()
     report = monitor_report(root)
     if path == "/api/monitor/status":
         return monitor_status(report)

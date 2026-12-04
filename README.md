@@ -69,6 +69,12 @@ Dashboard 同时提供仅绑定回环地址的只读查询接口。`GET /api/mon
 
 本地 MCP 查询服务使用 stdio JSON-RPC，启动命令为 `./scripts/vibe mcp`。它只提供 `get_monitor_status`、`get_signal`、`get_alert_history`、`get_decision_reviews` 和 `get_reference_risk` 五个只读工具。可以把 `/absolute/path/to/scripts/vibe` 作为 MCP command，参数使用 `mcp`。该服务不提供账户、交易、通知发送或研究写入工具。
 
+### 市场概况
+
+打开本地 Dashboard 会请求一次公开市场快照，点击「刷新行情」可重新获取。首页显示沪深 300、创业板指、恒生指数、恒生科技指数、标普 500 和纳斯达克综合指数的点位、较昨收涨跌幅与供应商时间。API 为 `GET /api/market/overview`，返回获取时间、来源和原始响应指纹。
+
+当前采用腾讯单一批量行情。以获取时刻为参照，供应商时间在 15 分钟内显示「近期快照」，更早的记录保留原时间，超过 7 天只留过期状态。抓取失败和单行校验失败会分别显式标注。美股交易日历状态保留待验证。手机可横向滚动查看时间和状态。
+
 ### 回测的交易日参考价
 
 有 Shadow 监控原始行情的交易日，可从私有 SQLite 导出已接受的腾讯报价观察，再用相同日期的未复权日线复核。示例命令使用已有的收盘日证据。
