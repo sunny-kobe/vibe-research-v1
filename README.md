@@ -55,6 +55,8 @@ Worker 会在每轮开始和完成时重新计算交易时段。若报价或分�
 
 Dashboard 仅监听本机回环地址并提供指定报告。Worker 自行运行，健康检查可通过 `python -m v1_2.monitor health` 从 SQLite 只读取得。健康检查返回 `PASS`、`DEGRADED`、`STALE` 或 `UNKNOWN`，其中 `STALE` 表示最近心跳超过配置的 180 秒阈值，`UNKNOWN` 也覆盖交易日历未核验。自动监察可加 `--strict`，此时只有 `PASS` 返回零退出码。A 股日历已核验至 2026 年末，港股日历已核验至 2027 年末。Worker 在当前已核验日历只剩 31 天时提示续期。
 
+Dashboard 同时提供仅绑定回环地址的只读查询接口。`GET /api/monitor/status` 返回心跳、行情、策略和运行版本，`GET /api/monitor/signals` 返回各标的的状态摘要，`GET /api/monitor/alerts` 返回本地投递尝试记录。接口不提供账户写入、交易或通知发送能力，也不读取公开仓库中的私人账户文件。
+
 ### 回测的交易日参考价
 
 有 Shadow 监控原始行情的交易日，可从私有 SQLite 导出已接受的腾讯报价观察，再用相同日期的未复权日线复核。示例命令使用已有的收盘日证据。

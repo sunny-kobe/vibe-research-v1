@@ -2,9 +2,11 @@
 from contextlib import contextmanager
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from shutil import copyfile
 from threading import Thread
+from urllib.request import urlopen
 
 import pytest
 from playwright.sync_api import sync_playwright
@@ -42,6 +44,12 @@ def browser_page(root):
 def dump(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def get_json(http, path):
+    with urlopen(f"http://127.0.0.1:{http.server_port}{path}") as response:
+        assert response.status == 200
+        return json.loads(response.read())
 
 
 def test_dashboard_chromium_and_missing_fields(tmp_path):
@@ -90,6 +98,33 @@ def test_dashboard_chromium_and_missing_fields(tmp_path):
         assert "99.53%" in page.locator("#risk").inner_text()
         assert "披露重叠下限 55.91% · 持仓日期 2026-08-31 / 2026-09-30" in page.locator("#risk").inner_text()
         assert "UNKNOWN" in page.locator("#risk").inner_text()
+
+
+def test_read_only_monitor_api(tmp_path):
+    now = datetime.now(timezone.utc).isoformat()
+    dump(tmp_path / "outputs/v1_2/latest.json", {
+        "at": now, "heartbeat_max_age_seconds": "invalid", "run_id": "monitor-fixture",
+        "report_version": "1.2", "rule_version": "V3.5", "mode": "shadow",
+        "latest_valid_quote_at": "2026-12-04T15:00:00+08:00", "status": "PASS",
+        "results": {"159915": {"status": "UNKNOWN", "stages": {"S1-A": {"status": "UNKNOWN"}, "S1-B": ["invalid"]}}},
+        "daily_trend": {"159915": {"stages": {"S2": {"status": "NO_SIGNAL"}}}},
+    })
+    with server(0, tmp_path, tmp_path / "missing.sqlite3") as http:
+        thread = Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        try:
+            status = get_json(http, "/api/monitor/status")
+            signals = get_json(http, "/api/monitor/signals")
+            alerts = get_json(http, "/api/monitor/alerts")
+        finally:
+            http.shutdown()
+            thread.join()
+    assert status["health_status"] == "PASS"
+    assert status["rule_version"] == "V3.5"
+    assert signals["signals"] == [{"symbol": "159915", "status": "UNKNOWN", "s1_a": "UNKNOWN",
+                                    "s1_b": "UNKNOWN", "s2": "NO_SIGNAL", "s3": "UNKNOWN",
+                                    "s4": "UNKNOWN"}]
+    assert alerts == {"status": "NOT_CONFIGURED", "alerts": []}
 
 
 @pytest.mark.skipif(not os.getenv("VIBE_BROWSER_REAL_REPORTS"), reason="requires local real report files")
