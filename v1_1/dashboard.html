@@ -182,7 +182,34 @@ function renderPortfolioRisk(risk) {
       '</div>' : '') +
     (overlaps.length ? '<div class="table-scroll">' +
       table(['基金组合', '已披露重叠下限', '持仓日期'], overlaps) + '</div>' : '') +
-    (sourceLinks.length ? '<p>披露来源 ' + sourceLinks.join(' · ') + '</p>' : ''));
+    (sourceLinks.length ? '<p>披露来源 ' + sourceLinks.join(' · ') + '</p>' : '') +
+    renderPortfolioPolicy(risk.policy));
+}
+function renderPortfolioPolicy(policy) {
+  if (!policy) return '';
+  if (policy.status === 'UNAVAILABLE') return '<p>风险政策无法读取或校验</p>';
+  const checks = rows(policy.checks);
+  const scenarios = rows(policy.scenarios);
+  if (!checks.length && !scenarios.length) return '';
+  const weight = value => value == null ? '—' : pct(Number(value));
+  const range = (lower, upper) => lower === upper ? weight(lower) : weight(lower) + ' 至 ' + weight(upper);
+  const labels = {
+    min_cash_weight: '最低现金占比', max_equity_weight: '权益仓位上限', max_security_weight: '单一标的上限',
+    max_issuer_weight: '发行人占比上限', max_drawdown: '历史回撤上限', max_tactical_weight: '战术仓位上限',
+    require_no_account_leverage: '无账户杠杆',
+  };
+  const status = {PASS: '通过', BREACH: '超限', UNKNOWN: '待核验', MODELED: '已估算', PARTIAL: '有限覆盖'};
+  const ruleLabel = rule => labels[rule] || rule.replace(/^sector:/, '行业 ').replace(/^theme:/, '主题 ');
+  return (checks.length ? '<h3>风险预算</h3><div class="table-scroll">' +
+    table(['规则', '限额', '观测值或区间', '状态'], checks.map(check => [
+      ruleLabel(check.rule), check.limit == null ? '—' : (check.direction === 'MIN' ? '≥ ' : '≤ ') + weight(check.limit),
+      range(check.lower, check.upper), status[check.status],
+    ])) + '</div>' : '') +
+    (scenarios.length ? '<h3>压力情景</h3><div class="table-scroll">' +
+    table(['情景', '口径', '假设下净值变化', '状态'], scenarios.map(scenario => [
+      scenario.name, scenario.scope === 'VALUATION_CURRENCY_TRANSLATION' ? '计价币种折算' : '多头净值配置',
+      range(scenario.conditional_nav_move?.lower, scenario.conditional_nav_move?.upper), status[scenario.status],
+    ])) + '</div>' : '');
 }
 async function research() {
   const pointer = await get('../outputs/v1_1/latest.json');

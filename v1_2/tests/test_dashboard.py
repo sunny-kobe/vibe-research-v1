@@ -20,9 +20,11 @@ from v1_2.dashboard import ROOT, portfolio_summary, server
 
 
 @contextmanager
-def browser_page(root, *, portfolio_checkpoint=None, performance_manifest=None, portfolio_disclosures=None):
+def browser_page(root, *, portfolio_checkpoint=None, performance_manifest=None, portfolio_disclosures=None,
+                 portfolio_risk_policy=None):
     with server(0, root, portfolio_checkpoint=portfolio_checkpoint,
-                performance_manifest=performance_manifest, portfolio_disclosures=portfolio_disclosures) as http:
+                performance_manifest=performance_manifest, portfolio_disclosures=portfolio_disclosures,
+                portfolio_risk_policy=portfolio_risk_policy) as http:
         thread = Thread(target=http.serve_forever, daemon=True)
         thread.start()
         try:
@@ -196,8 +198,12 @@ def test_dashboard_portfolio_requires_local_request_and_shows_reconciled_totals(
     disclosures.mkdir()
     filing = disclosures / "VOO.txt"
     filing.write_bytes(form())
+    risk_policy = tmp_path / "risk-policy.json"
+    dump(risk_policy, {"version": 1,
+                       "limits": {"min_cash_weight": ".40", "max_issuer_weight": ".45", "max_drawdown": ".20"},
+                       "scenarios": {"股票下跌": {"equity": "-.20"}, "美元变动": {"fx": {"USD": "-.10"}}}})
     with browser_page(tmp_path, portfolio_checkpoint=point, performance_manifest=manifest,
-                      portfolio_disclosures=disclosures) as page:
+                      portfolio_disclosures=disclosures, portfolio_risk_policy=risk_policy) as page:
         portfolio = page.locator("#portfolio")
         assert "9,300.00" in portfolio.inner_text()
         assert "39.78%" in portfolio.inner_text()
@@ -214,6 +220,11 @@ def test_dashboard_portfolio_requires_local_request_and_shows_reconciled_totals(
         assert "2026-11-27" in risk.inner_text()
         assert risk.get_by_role("link", name="VOO", exact=True).get_attribute("href").startswith("https://www.sec.gov/")
         assert "39.14%" in risk.get_by_role("row").filter(has_text="Alphabet Inc").inner_text()
+        assert "超限" in risk.get_by_role("row").filter(has_text="最低现金占比").inner_text()
+        assert "待核验" in risk.get_by_role("row").filter(has_text="发行人占比上限").inner_text()
+        assert "通过" in risk.get_by_role("row").filter(has_text="历史回撤上限").inner_text()
+        assert "-12.04% 至 -7.83%" in risk.get_by_role("row").filter(has_text="股票下跌").inner_text()
+        assert "-6.77%" in risk.get_by_role("row").filter(has_text="美元变动").inner_text()
 
         filing.write_bytes(b"malformed filing")
         page.reload()
@@ -263,6 +274,13 @@ def test_dashboard_portfolio_requires_local_request_and_shows_reconciled_totals(
         page.reload()
         portfolio.get_by_text("累计收益率（近似）", exact=True).wait_for()
         assert "280.00" in portfolio.inner_text()
+        portfolio.get_by_text("持仓风险", exact=True).click()
+        assert "待核验" in risk.get_by_role("row").filter(has_text="历史回撤上限").inner_text()
+        risk_policy.write_text("invalid configuration", encoding="utf-8")
+        page.reload()
+        portfolio.get_by_text("持仓风险", exact=True).click()
+        risk.get_by_text("风险政策无法读取或校验", exact=True).wait_for()
+        assert "9,300.00" in portfolio.inner_text()
         journal.write_bytes(journal.read_bytes() + b"\n")
         page.reload()
         portfolio.get_by_text("收益历史未通过现金流水对账", exact=True).wait_for()

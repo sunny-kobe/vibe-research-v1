@@ -17,6 +17,7 @@ from .exposure import CASH, disclosure_report, normalize_weights
 from .market_overview import market_overview
 from .monitor import health_snapshot
 from .performance import PerformanceEvidenceError, load_report
+from .risk_policy import evaluate_policy, exact_drawdown
 from .state import encode
 from .strategy import load_config
 
@@ -65,10 +66,22 @@ def portfolio_performance(manifest, at, nav, evidence, now):
                 break
     return {"status": "RECONCILED", "from": report["checkpoints"][0]["at"],
             "gain_cny": report["gain_cny"], "twr": report["twr"],
-            "linked_modified_dietz": report["linked_modified_dietz"], "today_gain_cny": daily}
+            "linked_modified_dietz": report["linked_modified_dietz"], "today_gain_cny": daily,
+            "exact_drawdown": exact_drawdown(report)}
 
 
-def portfolio_risk(values, at, disclosures):
+def portfolio_policy(path, report, values, drawdown):
+    if path is None:
+        return {"status": "NOT_CONFIGURED", "checks": [], "scenarios": []}
+    try:
+        policy = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+        return evaluate_policy(report, policy, valuation_currency=normalize_weights(values["by_currency"]),
+                               account_leverage_evidence=True, drawdown=drawdown)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, DecimalException, OverflowError):
+        return {"status": "UNAVAILABLE"}
+
+
+def portfolio_risk(values, at, disclosures, *, policy_path=None, drawdown=None):
     try:
         if disclosures is not None and not disclosures.is_dir():
             return {"status": "UNAVAILABLE"}
@@ -86,10 +99,11 @@ def portfolio_risk(values, at, disclosures):
     summary["issuers"] = report["issuers"][:5]
     for symbol in report["source_errors"].keys() & summary["funds"].keys():
         summary["funds"][symbol]["status"] = "DISCLOSURE_INVALID"
+    summary["policy"] = portfolio_policy(policy_path, report, values, drawdown)
     return summary
 
 
-def portfolio_summary(path, now, *, performance_manifest=None, disclosures=None):
+def portfolio_summary(path, now, *, performance_manifest=None, disclosures=None, risk_policy_path=None):
     if path is None:
         return {"status": "NOT_CONFIGURED"}
     try:
@@ -104,12 +118,14 @@ def portfolio_summary(path, now, *, performance_manifest=None, disclosures=None)
     for alias, components in sorted(values["by_account"].items()):
         accounts.append({"alias": alias, "kind": scope[alias],
                          "nav_cny": components["cash_cny"] + components["securities_cny"], **components})
+    performance = portfolio_performance(performance_manifest, at, nav, evidence, now)
     return {"status": "RECONCILED", "as_of": at.isoformat(), "currency": "CNY",
             "nav_cny": nav, "cash_cny": values["cash_cny"], "securities_cny": values["securities_cny"],
             "cash_weight": values["cash_cny"] / nav,
             "accounts": accounts, "currency_values_cny": values["by_currency"],
-            "performance": portfolio_performance(performance_manifest, at, nav, evidence, now),
-            "risk": portfolio_risk(values, at, disclosures)}
+            "performance": performance,
+            "risk": portfolio_risk(values, at, disclosures, policy_path=risk_policy_path,
+                                   drawdown=performance.get("exact_drawdown"))}
 
 
 def monitor_status(report):
@@ -290,6 +306,7 @@ class Dashboard(BaseHTTPRequestHandler):
                 self.server.portfolio_checkpoint, datetime.now(timezone.utc),
                 performance_manifest=self.server.performance_manifest,
                 disclosures=self.server.portfolio_disclosures,
+                risk_policy_path=self.server.portfolio_risk_policy,
             ))
             return
         if path in API_PATHS:
@@ -316,13 +333,14 @@ class Dashboard(BaseHTTPRequestHandler):
 
 
 def server(port, root=ROOT, monitor_db=None, *, portfolio_checkpoint=None, performance_manifest=None,
-           portfolio_disclosures=None):
+           portfolio_disclosures=None, portfolio_risk_policy=None):
     http = ThreadingHTTPServer(("127.0.0.1", port), Dashboard)
     http.report_root = root.resolve()
     http.monitor_db = Path(monitor_db or os.getenv("VIBE_MONITOR_DB", ROOT / "work" / "v1_2" / "monitor.sqlite3")).resolve()
     http.portfolio_checkpoint = portfolio_checkpoint
     http.performance_manifest = performance_manifest
     http.portfolio_disclosures = portfolio_disclosures
+    http.portfolio_risk_policy = portfolio_risk_policy
     return http
 
 
@@ -330,7 +348,9 @@ if __name__ == "__main__":
     checkpoint = os.getenv("VIBE_DASHBOARD_ACCOUNT_CHECKPOINT")
     history = os.getenv("VIBE_DASHBOARD_PERFORMANCE_MANIFEST")
     disclosures = os.getenv("VIBE_DASHBOARD_FUND_DISCLOSURES")
+    risk_policy = os.getenv("VIBE_DASHBOARD_RISK_POLICY")
     with server(5932, portfolio_checkpoint=Path(checkpoint).expanduser() if checkpoint else None,
                 performance_manifest=Path(history).expanduser() if history else None,
-                portfolio_disclosures=Path(disclosures).expanduser() if disclosures else None) as http:
+                portfolio_disclosures=Path(disclosures).expanduser() if disclosures else None,
+                portfolio_risk_policy=Path(risk_policy).expanduser() if risk_policy else None) as http:
         http.serve_forever()
