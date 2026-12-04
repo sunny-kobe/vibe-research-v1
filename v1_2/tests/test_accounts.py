@@ -136,3 +136,41 @@ def test_accounts_and_upstream_aggregate_must_agree(book):
                                       NOW - timedelta(hours=24), NOW)
     assert values is None
     assert evidence["reason"] == "ACCOUNT_AGGREGATE_POSITIONS_MISMATCH"
+
+
+def test_broker_reserved_orders_consume_stage_and_replacement_budget_without_double_charging_cash(book):
+    snap, view, root = book
+    view_path, snap_path = root / "view.json", root / "accounts.json"
+    snap["accounts"]["order"]["cash"]["CNY"]["available"] = "22500"
+    ledger = {
+        "confirmed": True, "confirmed_at": NOW.isoformat(), "currency": "CNY", "pending_cny": 0,
+        "remaining_loss_budget_cny": 500, "open_risk_cny": 0, "remaining_theme_budget_cny": 10000,
+        "global_book_complete": True, "leverage": False, "fills": [], "positions": POSITIONS,
+        "upstream_holdings_sha256": write(view_path, view), "account_snapshot_sha256": write(snap_path, snap),
+        "account_scope": SCOPE, "funding_account": "order",
+    }
+    order = {"order_id": "fixture-order", "symbol": "512480", "remaining_cny": 3000,
+             "cash_already_reserved": True}
+    ledger["pending_orders"] = [order]
+    cfg = load_config()
+    cfg["mode"] = "enabled"
+
+    def check(value):
+        return funding(root / "unused.json", "159915", cfg, NOW, value, 50, view_path, snap_path,
+                       ledger_data=ledger)
+
+    result = check(2500)
+    assert set(result["reasons"]) == {"SHARED_STAGE_BUDGET", "COMPETING_GROWTH_ALLOCATION"}
+    assert "available_cny" not in str(result)
+    order["symbol"] = "563360"
+    assert check(2000)["status"] == "PASS"
+    cfg["category_caps_cny"]["growth"] = 2500
+    assert check(2000)["status"] == "PASS"
+    order["cash_already_reserved"] = False
+    assert check(2000)["status"] == "PENDING_VERIFICATION"
+    ledger["pending_cny"] = 3000
+    assert set(check(2000)["reasons"]) == {"CASH_RESERVE"}
+    ledger["pending_orders"] = [order, order.copy()]
+    assert check(2000)["status"] == "PENDING_VERIFICATION"
+    del ledger["pending_orders"]
+    assert check(2000)["reasons"] == ["PENDING_ORDER_SCOPE_REQUIRED"]
