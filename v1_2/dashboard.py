@@ -16,6 +16,7 @@ from .calendar import CN
 from .exposure import CASH, disclosure_report, normalize_weights
 from .market_overview import market_overview
 from .monitor import health_snapshot
+from .opportunities import read_pool
 from .performance import PerformanceEvidenceError, load_report
 from .risk_policy import evaluate_policy, exact_drawdown
 from .state import encode
@@ -293,14 +294,18 @@ class Dashboard(BaseHTTPRequestHandler):
             self.send_header("Location", "/v1_1/dashboard.html")
             self.end_headers()
             return
-        if path == "/api/portfolio/summary":
+        if path in {"/api/portfolio/summary", "/api/opportunities"}:
+            view = "portfolio" if path == "/api/portfolio/summary" else "opportunities"
             port = self.server.server_port
             hosts = self.headers.get_all("Host", [])
             allowed = (len(hosts) == 1 and hosts[0] in {f"127.0.0.1:{port}", f"localhost:{port}"}
                        and self.headers.get("Sec-Fetch-Site", "same-origin") == "same-origin"
-                       and self.headers.get("X-Vibe-Local-View") == "portfolio")
+                       and self.headers.get("X-Vibe-Local-View") == view)
             if not allowed:
                 self.json_response({"status": "FORBIDDEN"}, 403)
+                return
+            if view == "opportunities":
+                self.json_response(read_pool(self.server.opportunity_pool, datetime.now(timezone.utc)))
                 return
             self.json_response(portfolio_summary(
                 self.server.portfolio_checkpoint, datetime.now(timezone.utc),
@@ -333,7 +338,7 @@ class Dashboard(BaseHTTPRequestHandler):
 
 
 def server(port, root=ROOT, monitor_db=None, *, portfolio_checkpoint=None, performance_manifest=None,
-           portfolio_disclosures=None, portfolio_risk_policy=None):
+           portfolio_disclosures=None, portfolio_risk_policy=None, opportunity_pool=None):
     http = ThreadingHTTPServer(("127.0.0.1", port), Dashboard)
     http.report_root = root.resolve()
     http.monitor_db = Path(monitor_db or os.getenv("VIBE_MONITOR_DB", ROOT / "work" / "v1_2" / "monitor.sqlite3")).resolve()
@@ -341,6 +346,7 @@ def server(port, root=ROOT, monitor_db=None, *, portfolio_checkpoint=None, perfo
     http.performance_manifest = performance_manifest
     http.portfolio_disclosures = portfolio_disclosures
     http.portfolio_risk_policy = portfolio_risk_policy
+    http.opportunity_pool = opportunity_pool
     return http
 
 
@@ -349,8 +355,10 @@ if __name__ == "__main__":
     history = os.getenv("VIBE_DASHBOARD_PERFORMANCE_MANIFEST")
     disclosures = os.getenv("VIBE_DASHBOARD_FUND_DISCLOSURES")
     risk_policy = os.getenv("VIBE_DASHBOARD_RISK_POLICY")
+    opportunities = os.getenv("VIBE_DASHBOARD_OPPORTUNITIES")
     with server(5932, portfolio_checkpoint=Path(checkpoint).expanduser() if checkpoint else None,
                 performance_manifest=Path(history).expanduser() if history else None,
                 portfolio_disclosures=Path(disclosures).expanduser() if disclosures else None,
-                portfolio_risk_policy=Path(risk_policy).expanduser() if risk_policy else None) as http:
+                portfolio_risk_policy=Path(risk_policy).expanduser() if risk_policy else None,
+                opportunity_pool=Path(opportunities).expanduser() if opportunities else None) as http:
         http.serve_forever()

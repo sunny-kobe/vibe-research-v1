@@ -29,6 +29,11 @@
     .asset-totals dd { margin: 0; font-size: 18px; font-variant-numeric: tabular-nums; }
     .asset-risk { margin-top: 16px; }
     .asset-risk a { color: #b8d5ff; }
+    .opportunity-card { margin-top: 14px; }
+    .opportunity-card select { font: inherit; color: inherit; background: #252c30; padding: 4px 8px; }
+    .opportunity-card details { border-top: 1px solid #30373c; padding: 8px 0; }
+    .opportunity-card dt { color: #aab4ba; }
+    .opportunity-card dd { margin: 0 0 8px; overflow-wrap: anywhere; white-space: pre-wrap; }
     .table-scroll { overflow-x: auto; }
     .table-scroll td { white-space: nowrap; }
   </style>
@@ -43,6 +48,7 @@
   </section>
   <section class="card asset-card"><h2>个人资产</h2><div id="portfolio">读取中</div></section>
   <section class="card"><h2>实时监控</h2><div id="monitor">读取中</div></section>
+  <section class="card opportunity-card"><h2>机会与观察池</h2><div id="opportunities">读取中</div></section>
   <section class="grid" id="cards"></section>
   <section class="card"><h2>ETF 回测</h2><div id="backtests" class="muted">读取中</div></section>
   <section class="card"><h2>S1–S4 Shadow Mode</h2><div id="shadow" class="muted">读取中</div></section>
@@ -258,6 +264,38 @@ async function research() {
   }
   render('risk', riskRows.length ? table(['指标', '结果'], riskRows) : unknown);
 }
+async function renderOpportunities() {
+  const response = await fetch('/api/opportunities', {
+    cache: 'no-store', headers: {'X-Vibe-Local-View': 'opportunities'},
+  });
+  const pool = response.ok ? await response.json() : null;
+  if (!['READY', 'PARTIAL'].includes(pool?.status)) {
+    render('opportunities', pool?.status === 'NOT_CONFIGURED' ? '尚未配置本地观察池' : '观察池暂不可用');
+    return;
+  }
+  const labels = {RESEARCH: '值得深入研究', WATCH: '持续观察', VALUATION_NOT_MET: '估值不足',
+    RISK_TOO_HIGH: '风险过高', INSUFFICIENT_DATA: '数据不足', EXCLUDED: '排除'};
+  const items = rows(pool.items);
+  const fields = [['发现时间', 'discovered_at'], ['发现依据', 'basis'], ['当前假设', 'thesis'],
+    ['潜在反证', 'counterevidence'], ['研究任务', 'next_task'], ['进入条件', 'entry_condition'],
+    ['退出条件', 'exit_condition']];
+  render('opportunities', (pool.invalid ? '<p>有 ' + esc(pool.invalid) + ' 条记录待核验</p>' : '') +
+    '<label>分类 <select id="opportunity-filter"><option value="">全部</option>' +
+    Object.entries(labels).map(([value, label]) => '<option value="' + esc(value) + '">' + esc(label) + '</option>').join('') +
+    '</select></label><div id="opportunity-results"></div>');
+  const filter = select('opportunity-filter');
+  const update = () => {
+    const filtered = items.filter(item => !filter.value || item.classification === filter.value);
+    select('opportunity-results').innerHTML = filtered.map(item =>
+      '<details><summary>' + esc([item.symbol, item.name, labels[item.classification],
+        '优先级 ' + item.priority].filter(Boolean).join(' · ')) + '</summary><dl>' +
+      [...fields.map(([label, key]) => [label, item[key]]), ['来源', rows(item.source_refs).join('\n')]]
+        .map(([label, value]) => '<dt>' + esc(label) + '</dt><dd>' + esc(value || '待补充') + '</dd>').join('') +
+      '</dl></details>').join('') || '<p>没有符合所选分类的记录</p>';
+  };
+  filter.addEventListener('change', update);
+  update();
+}
 async function monitoring() {
   const report = await get('../outputs/v1_2/latest.json');
   if (report?.report_version !== '1.2' || !report?.run_id) {
@@ -300,6 +338,7 @@ const refreshMonitor = () => monitoring().catch(() => render('monitor', unknown)
 select('refresh-market').addEventListener('click', refreshMarket);
 refreshMarket();
 renderPortfolio().catch(() => render('portfolio', '账户快照暂不可用'));
+renderOpportunities().catch(() => render('opportunities', '观察池暂不可用'));
 refreshMonitor();
 setInterval(refreshMonitor, 45000);
 </script>

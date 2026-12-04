@@ -5,11 +5,13 @@ from hashlib import sha256
 from http.client import HTTPConnection
 import json
 import os
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from shutil import copyfile
 from threading import Thread
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from urllib.request import urlopen
 
 import pytest
@@ -21,10 +23,10 @@ from v1_2.dashboard import ROOT, portfolio_summary, server
 
 @contextmanager
 def browser_page(root, *, portfolio_checkpoint=None, performance_manifest=None, portfolio_disclosures=None,
-                 portfolio_risk_policy=None):
+                 portfolio_risk_policy=None, opportunity_pool=None):
     with server(0, root, portfolio_checkpoint=portfolio_checkpoint,
                 performance_manifest=performance_manifest, portfolio_disclosures=portfolio_disclosures,
-                portfolio_risk_policy=portfolio_risk_policy) as http:
+                portfolio_risk_policy=portfolio_risk_policy, opportunity_pool=opportunity_pool) as http:
         thread = Thread(target=http.serve_forever, daemon=True)
         thread.start()
         try:
@@ -98,6 +100,7 @@ def test_dashboard_chromium_and_missing_fields(tmp_path, monkeypatch):
     })
     with browser_page(tmp_path) as page:
         assert "尚未配置已确认的账户快照" in page.locator("#portfolio").inner_text()
+        page.locator("#opportunities").get_by_text("尚未配置本地观察池", exact=True).wait_for()
         market = page.locator("#market[data-ready=true]")
         market.wait_for()
         assert "4000.25" in market.get_by_role("row").filter(has_text="沪深300").inner_text()
@@ -290,6 +293,54 @@ def test_dashboard_portfolio_requires_local_request_and_shows_reconciled_totals(
         snapshot.write_bytes(snapshot.read_bytes() + b"\n")
         page.reload()
         portfolio.get_by_text("账户快照未通过对账", exact=True).wait_for()
+
+
+def test_upstream_watch_to_dashboard_opportunities(tmp_path, monkeypatch, upstream_api):
+    port, token_file = upstream_api
+    with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+        for symbol in ("VOO", "QQQM"):
+            client.request("POST", "/ledger/watch", json.dumps({"symbol": symbol, "note": "隔离自选记录"}),
+                           {"Authorization": "Bearer " + token_file.read_text().strip(),
+                            "Content-Type": "application/json"})
+            response = client.getresponse()
+            assert 200 <= response.status < 300
+            response.read()
+    path = tmp_path / ".private/opportunities.json"
+    cmd = [sys.executable, "-m", "v1_2.opportunities", str(path),
+           "--import-watch", str(token_file), "--port", str(port)]
+    imported = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=True, timeout=20)
+    assert json.loads(imported.stdout) == {"status": "IMPORTED", "entries": 2}
+    raw = path.read_bytes()
+    repeat = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=20)
+    assert repeat.returncode == 1 and path.read_bytes() == raw
+    records = json.loads(raw)
+    assert all(row["classification"] == "INSUFFICIENT_DATA" and row["source_refs"][0].startswith("upstream-ledger:watch:")
+               for row in records["items"])
+    voo = next(row for row in records["items"] if row["symbol"] == "VOO")
+    voo.update(classification="RESEARCH", priority=1, basis="模拟机会依据", thesis="模拟可检验假设",
+               counterevidence="模拟反证", next_task="核对披露", entry_condition="通过研究复核",
+               exit_condition="假设失效")
+    records["items"].append({**voo, "symbol": "NVDA", "counterevidence": ""})
+    dump(path, records)
+    html = tmp_path / "v1_1/dashboard.html"
+    html.parent.mkdir()
+    copyfile(ROOT / "v1_1/dashboard.html", html)
+    dump(tmp_path / "outputs/v1_1/latest.json", {})
+    dump(tmp_path / "outputs/v1_2/latest.json", {})
+    monkeypatch.setattr("v1_2.dashboard.market_overview", lambda: {"indices": []})
+    with browser_page(tmp_path, opportunity_pool=path) as page:
+        panel = page.locator("#opportunities")
+        panel.get_by_text("有 1 条记录待核验", exact=True).wait_for()
+        selection = panel.get_by_label("分类")
+        selection.select_option("RESEARCH")
+        assert panel.locator("summary").count() == 1
+        panel.get_by_text("VOO · 值得深入研究 · 优先级 1", exact=True).click()
+        assert "模拟反证" in panel.inner_text() and "假设失效" in panel.inner_text()
+        selection.select_option("INSUFFICIENT_DATA")
+        assert "QQQM" in panel.locator("summary").inner_text()
+        assert "NVDA" not in panel.inner_text()
+        response = page.request.get(urljoin(page.url, "/api/opportunities"))
+        assert response.status == 403
 
 
 def test_read_only_monitor_api(tmp_path):

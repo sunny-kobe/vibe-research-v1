@@ -102,6 +102,18 @@ VIBE_DASHBOARD_PERFORMANCE_MANIFEST=.local/history/manifest.json ./scripts/vibe 
 
 如需在同一卡片查看限额与压力情景，启动时一并指定 `VIBE_DASHBOARD_RISK_POLICY=.local/risk-policy.json`。它沿用下文「组合风险预算与压力情景」的配置。回撤限额只采用与账户末点完全一致的精确时间加权收益历史。股票和行业冲击显示净值变化区间，汇率情景按账本的计价币种折算。
 
+### 机会与观察池
+
+用现有上游工作台的自选生成本地观察池。导入保留标的、创建时间、备注和原记录编号。每条导入项起始分类为数据不足，优先级为 3。命令只在指定文件尚未存在时生成观察池。
+
+```sh
+./scripts/vibe v1_2.opportunities .local/opportunities.json --import-watch /path/to/upstream/api.token
+./scripts/vibe v1_2.opportunities .local/opportunities.json
+VIBE_DASHBOARD_OPPORTUNITIES=.local/opportunities.json ./scripts/vibe dashboard
+```
+
+在本地文件编辑每条记录。优先级 1 最高，分类可用 `RESEARCH`、`WATCH`、`VALUATION_NOT_MET`、`RISK_TOO_HIGH`、`INSUFFICIENT_DATA` 或 `EXCLUDED`。除「数据不足」外，记录需要填写发现依据 `basis`、当前假设 `thesis`、反证 `counterevidence`、研究任务 `next_task`、进入观察条件 `entry_condition`、退出条件 `exit_condition` 和来源 `source_refs`。首页按优先级排序，支持分类筛选和展开详情。手动新增时填写代码 `symbol` 和带时区的发现时间 `discovered_at`。
+
 ### 回测的交易日参考价
 
 有 Shadow 监控原始行情的交易日，可从私有 SQLite 导出已接受的腾讯报价观察，再用相同日期的未复权日线复核。示例命令使用已有的收盘日证据。
