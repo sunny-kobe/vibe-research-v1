@@ -20,6 +20,7 @@ from .calendar import CN, coverage, latest_complete_end, phase, previous_trading
 from .daily_trend import evaluate_daily_trend
 from .market import (Quote, complete_bars, eastmoney_bars, eastmoney_quote, final_daily_bar,
                      quote_quality, tencent_bars, tencent_quotes)
+from .hk_breadth import fetch_close_breadth
 from .hk_sources import fetch_hk_context
 from .review_agenda import scan_archive, sync_local_events
 from .state import connect, drain, encode, queue, read_summary, send
@@ -343,6 +344,16 @@ class Monitor:
                 if self.config["mode"] == "enabled":
                     queue(db, str_id(rid, level), f"Vibe Research {level}", level,
                           stamp.isoformat(), (stamp + timedelta(minutes=5)).isoformat())
+            hk_close = previous.get("hk_close_breadth")
+            if (status == "CLOSED" and sessions(day) and coverage(day, "HK")["status"] != "NOT_VERIFIED"
+                    and any(spec.get("hk_index") == "HSIDI" for spec in self.universe.values())
+                    and (not hk_close or hk_close["date"] != str(day) or (
+                        hk_close["status"] != "PASS" and stamp >=
+                        datetime.fromisoformat(hk_close["checked_at"]) + timedelta(minutes=10)
+                    ))):
+                checked = fetch_close_breadth(day, stamp, attempts)
+                if checked.get("reason") != "HK_SESSION_CLOSE_PENDING":
+                    hk_close = checked | {"checked_at": stamp.isoformat()}
             report = {"run_id": rid, "report_version": self.config["report_version"],
                       "rule_version": self.config["rule_version"], "mode": self.config["mode"],
                       "formal_rule_status": self.config["formal_rule_status"], "config_sha256": self.config_id,
@@ -354,6 +365,8 @@ class Monitor:
                       "heartbeat_max_age_seconds": self.params["health_max_age_seconds"],
                       "daily": daily, "daily_confirmed": len(daily) == len(candidates), "daily_trend": daily_trend,
                       "attempts": [{k: v for k, v in item.items() if k != "raw"} for item in attempts]}
+            if hk_close is not None:
+                report["hk_close_breadth"] = hk_close
             if self.decision_archive is not None:
                 agenda = scan_archive(self.decision_archive, stamp)
                 sync_local_events(db, agenda, stamp)
