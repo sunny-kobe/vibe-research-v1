@@ -105,6 +105,31 @@ def equity_scenario(case, issuers, sector_shocks, issuer_shocks, unidentified_eq
             "economic_nav_move": None}
 
 
+def fund_sector_scenario(case, report, sector_shocks):
+    taxonomies = {key.partition(":")[0] for key in sector_shocks}
+    if (len(taxonomies) != 1 or case.get("issuers") or case.get("themes")
+            or any(not key.partition(":")[2].strip() for key in sector_shocks)):
+        return {"scope": "FUND_SECTOR_NAV_ALLOCATION", "status": "UNKNOWN",
+                "reason": "SECTOR_SHOCK_OVERLAP_UNVERIFIED", "observed_contribution": None,
+                "conditional_nav_move": None, "economic_nav_move": None}
+    taxonomy, = taxonomies
+    classification = report.get("fund_sector_classifications", {}).get(taxonomy, {})
+    weights = {key: amount(value) for key, value in classification.get("weights", {}).items()}
+    default = fraction(case.get("equity", 0), -ONE)
+    observed = sum(weight * sector_shocks.get(f"{taxonomy}:{name}", default) for name, weight in weights.items())
+    classified = sum(weights.values())
+    known_equity = amount(report["known_equity_weight"])
+    unclassified_equity = max(ZERO, known_equity - classified)
+    residual = max(ZERO, ONE - amount(report["cash_weight"]) - max(known_equity, classified))
+    shocks = [default, *sector_shocks.values()]
+    lower = observed + unclassified_equity * min(shocks) + residual * min(ZERO, *shocks)
+    upper = observed + unclassified_equity * max(shocks) + residual * max(ZERO, *shocks)
+    return {"scope": "FUND_SECTOR_NAV_ALLOCATION", "taxonomy": taxonomy,
+            "status": "MODELED" if lower == upper else "PARTIAL",
+            "observed_contribution": observed, "classified_weight": classified,
+            "conditional_nav_move": {"lower": lower, "upper": upper}, "economic_nav_move": None}
+
+
 def scenario_result(case, themes, report, valuation_currency, unidentified_equity, unexplained_assets):
     if not isinstance(case, dict) or not case or set(case) - {"equity", "sectors", "issuers", "themes", "fx"}:
         raise ValueError("INVALID_RISK_SCENARIO")
@@ -126,7 +151,7 @@ def scenario_result(case, themes, report, valuation_currency, unidentified_equit
     # contribute issuer shocks, with conflicts surfaced before calculation.
     sector_shocks = {key: fraction(raw, -ONE) for key, raw in case.get("sectors", {}).items()}
     if any(key.partition(":")[0] in {"CSRC", "BICS"} for key in sector_shocks):
-        raise ValueError("FUND_SECTOR_SHOCK_REQUIRES_ISSUER_MAPPING")
+        return fund_sector_scenario(case, report, sector_shocks)
     issuer_shocks = {}
     for name, raw in case.get("themes", {}).items():
         if name not in themes:

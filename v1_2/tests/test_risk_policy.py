@@ -116,3 +116,24 @@ def test_non_sec_archive_cannot_crash_disclosure_loading(tmp_path):
     funds, errors = read_disclosures(tmp_path, DAY)
     assert funds["159915"].coverage == "QUARTERLY_TOP10"
     assert errors == {"VOO": "DISCLOSURE_INVALID"}
+
+
+def test_fund_sector_shocks_bound_unclassified_stocks_without_double_counting():
+    from v1_2.exposure import disclosure_report
+
+    exposures = disclosure_report({"563360": ".4", "159915": ".4", "520500": ".2"}, DAY)
+    policy = {"version": 1, "scenarios": {
+        "manufacturing": {"sectors": {"CSRC:C": "-.2"}},
+        "conflict": {"sectors": {"CSRC:C": "-.2", "BICS:Health Care": "-.1"}},
+        "issuer_conflict": {"sectors": {"CSRC:C": "-.2"}, "issuers": {A: "-.3"}},
+    }}
+    scenarios = evaluate_policy(exposures, policy)["scenarios"]
+    weights = exposures["fund_sector_classifications"]["CSRC"]["weights"]
+    manufacturing = scenarios[0]
+    observed = weights["C"] * Decimal("-.2")
+    assert manufacturing["status"] == "PARTIAL"
+    assert manufacturing["observed_contribution"] == observed
+    assert manufacturing["conditional_nav_move"]["upper"] == observed
+    expected_lower = (weights["C"] + 1 - sum(weights.values())) * Decimal("-.2")
+    assert abs(manufacturing["conditional_nav_move"]["lower"] - expected_lower) < Decimal("1e-25")
+    assert all(row["reason"] == "SECTOR_SHOCK_OVERLAP_UNVERIFIED" for row in scenarios[1:])
