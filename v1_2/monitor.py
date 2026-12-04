@@ -25,7 +25,7 @@ from .hk_sources import fetch_hk_context
 from .iopv import fetch_iopv_snapshot, iopv_observation
 from .review_agenda import scan_archive, sync_local_events
 from .state import connect, drain, encode, queue, read_summary, send
-from .strategy import DEFAULT_CONFIG, evaluate, load_config
+from .strategy import DEFAULT_CONFIG, evaluate, funding_group, load_config
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DB = ROOT / "work" / "v1_2" / "monitor.sqlite3"
@@ -364,11 +364,17 @@ class Monitor:
                                          "quote_quality": packet.get("quality"),
                                          "bar_source": source, "bar_end": bar_end, "bar_round_id": source_round,
                                          "quote_source": packet.get("source")}
-                    if stage["status"] == "TECHNICAL_TRIGGER":
-                        self.trigger(db, code, path, cutoff, evaluated_at, stage)
-                db.execute("INSERT INTO evaluations VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET result=excluded.result",
-                           (code, bar_end, self.config_id, encode(stages)))
                 record["stages"], record["bar_end"] = stages, bar_end
+            joint_funding = self.review_joint_funding(results, stamp)
+            for code, record in results.items():
+                if "bar_end" not in record:
+                    continue
+                stages = record["stages"]
+                for path, stage in stages.items():
+                    if stage["status"] == "TECHNICAL_TRIGGER":
+                        self.trigger(db, code, path, cutoff, stamp, stage)
+                db.execute("INSERT INTO evaluations VALUES (?,?,?,?) ON CONFLICT DO UPDATE SET result=excluded.result",
+                           (code, record["bar_end"], self.config_id, encode(stages)))
             valid_times = [row["quote_time"] for row in results.values() if row["quote_time"]]
             if previous.get("latest_valid_quote_at"):
                 valid_times.append(previous["latest_valid_quote_at"])
@@ -423,6 +429,8 @@ class Monitor:
                       "heartbeat_max_age_seconds": self.params["health_max_age_seconds"],
                       "daily": daily, "daily_confirmed": len(daily) == len(candidates), "daily_trend": daily_trend,
                       "attempts": [{k: v for k, v in item.items() if k != "raw"} for item in attempts]}
+            if joint_funding is not None:
+                report["s1_joint_funding"] = joint_funding
             if hk_close is not None:
                 report["hk_close_breadth"] = hk_close
             if hk_live is not None:
@@ -485,6 +493,30 @@ class Monitor:
     @staticmethod
     def unknown(reason):
         return {path: {"status": "UNKNOWN", "missing": [reason]} for path in ("S1-A", "S1-B")}
+
+    def review_joint_funding(self, results, stamp):
+        stages_by_symbol = {}
+        for symbol, record in results.items():
+            stages = [stage for stage in record.get("stages", {}).values()
+                      if stage["status"] == "TECHNICAL_TRIGGER" and stage["funding"]["status"] == "PASS"]
+            if stages:
+                stages_by_symbol[symbol] = stages
+        if len(stages_by_symbol) < 2:
+            return None
+
+        # S1-A and S1-B are alternative entries for the same symbol.
+        proposals = {symbol: (max(stage["planned_cost_cny"] for stage in stages),
+                              max(stage["gap_loss_cny"] for stage in stages))
+                     for symbol, stages in stages_by_symbol.items()}
+        joint = funding_group(self.ledger, proposals, self.config, stamp, self.holdings_view, self.accounts_snapshot)
+        if joint["status"] != "PASS":
+            for stages in stages_by_symbol.values():
+                for stage in stages:
+                    stage["funding"] = stage["funding"] | {
+                        "status": "PENDING_VERIFICATION",
+                        "reasons": ["SHARED_CANDIDATE_ALLOCATION_REQUIRED", *joint["reasons"]],
+                    }
+        return {"status": joint["status"], "symbols": sorted(proposals), "reasons": joint["reasons"]}
 
     def trigger(self, db, code, path, cutoff, stamp, stage):
         key = str_id(self.config_id, code, path, cutoff.isoformat())

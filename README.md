@@ -250,6 +250,7 @@ python -m v1_2.maintenance prune work/v1_2/monitor.sqlite3 \
 
 ## 配置、台账与测试通知
 
+- 同轮多个 S1 标的单笔资金通过时，Worker 还会用同一份确认台账联审总金额、类别、替换互斥、现金及风险预算。S1-A、S1-B 对同一标的只计一笔，金额与压力损失分别取两路较大值。联审未通过时，当轮有关候选的资金状态为待分配复核。
 - S1 结构失效后，Worker 读取 SQLite 的失效时间。同标的同路径若只有失效前完成的 5 分钟 K 线，即使报价回升也显示 `REENTRY_WAIT`，等失效后首根完整 K 线才能重新评估。
 - [策略配置](v1_2/strategy-v3.5.json) 记录 V3.5 目标、正式条款核对状态和工程假设。用 `VIBE_MONITOR_CONFIG` 指向本地副本。正式通知同时要求规则、真实盘中数据及手机通知验收通过。
 - `VIBE_LEDGER_PATH` 默认为 `.local/ledger.json`。确认字段包括 `confirmed`、带时区的 `confirmed_at`、`currency`（CNY）、`global_book_complete`、`leverage`、`positions`（证券及合计数量）、`fills`（每笔含 `symbol`、`deployed_cny`，本轮卖出仍占累计额度）及风险额度 `pending_cny`、`remaining_loss_budget_cny`、`open_risk_cny`、`remaining_theme_budget_cny`。其中 `pending_cny` 只录入尚未从券商可用现金扣除的计划预留。可用 `pending_orders` 逐笔列出同一资金账户尚未成交的买入委托，每笔填写 `order_id`、`symbol`、含费用的剩余金额 `remaining_cny` 和布尔值 `cash_already_reserved`。已冻结和未冻结委托均占用阶段、所属类别及组合权益预算。未冻结委托的金额合计须与 `pending_cny` 一致。旧字段 `cash_cny`、`global_nav_cny`、`global_equity_cny` 仍可供无账户快照的 Shadow 审核。

@@ -705,3 +705,51 @@ def test_worker_waits_for_bar_after_structural_invalidation_even_after_restart(t
             ("STRUCTURE_INVALIDATED",), (None,),
         ]
         assert db.execute("SELECT COUNT(*) FROM outbox").fetchone() == (0,)
+
+
+def test_worker_persists_joint_funding_before_recording_simultaneous_signals(tmp_path, monkeypatch):
+    cfg = load_config()
+    cfg["universe"] = {code: cfg["universe"][code] for code in ("159915", "563360")}
+    now = datetime(2026, 12, 1, 10, 0, 10, tzinfo=CN)
+    costs = {"159915": (3000, 2600), "563360": (2500, 2300)}
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(json.dumps({
+        "confirmed": True, "confirmed_at": now.isoformat(), "currency": "CNY",
+        "global_book_complete": True, "leverage": False, "fills": [], "positions": {},
+        "pending_cny": 0, "remaining_loss_budget_cny": 500, "open_risk_cny": 0,
+        "remaining_theme_budget_cny": 10000, "cash_cny": 30000,
+        "global_nav_cny": 100000, "global_equity_cny": 30000,
+    }))
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    def signals(symbol, *_):
+        from v1_2.strategy import funding
+
+        return {path: {"status": "TECHNICAL_TRIGGER", "planned_cost_cny": cost, "gap_loss_cny": 100,
+                       "funding": funding(ledger, symbol, cfg, now, cost, 100),
+                       "invalidation": 9.9, "do_not_chase_above": 10.5}
+                for path, cost in zip(("S1-A", "S1-B"), costs[symbol], strict=True)}
+
+    monkeypatch.setattr("v1_2.monitor.datetime", Frozen)
+    monkeypatch.setattr("v1_2.monitor.evaluate", signals)
+    monkeypatch.setattr(Monitor, "quotes", lambda *_: {})
+    monkeypatch.setattr(Monitor, "bars", lambda *_: (([], []), "fixture"))
+    worker = Monitor(cfg, tmp_path / "events.db", ledger, tmp_path / "latest.json")
+    first = worker.acquire(False)
+    assert first["s1_joint_funding"] == {
+        "status": "REJECTED", "symbols": ["159915", "563360"], "reasons": ["SHARED_STAGE_BUDGET"],
+    }
+    with closing(connect(worker.db_path)) as db:
+        archived = [json.loads(raw) for raw, in db.execute("SELECT trigger FROM events")]
+        assert len(archived) == 4
+        assert all(row["funding"]["status"] == "PENDING_VERIFICATION" for row in archived)
+
+    costs["563360"] = (2000, 1900)
+    now += timedelta(minutes=5)
+    second = worker.acquire(False)
+    assert second["s1_joint_funding"]["status"] == "PASS"
+    assert second["results"]["159915"]["stages"]["S1-A"]["funding"]["status"] == "PASS"

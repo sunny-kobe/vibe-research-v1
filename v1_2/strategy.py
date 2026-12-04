@@ -281,7 +281,12 @@ def pending_commitments(data, universe, pending_cny):
 
 def funding(path, symbol, cfg, now, planned_cost, gap_loss, holdings_view=None, accounts_snapshot=None,
             *, ledger_data=None):
-    """Only an explicitly confirmed local CNY ledger can clear funding."""
+    return funding_group(path, {symbol: (planned_cost, gap_loss)}, cfg, now, holdings_view, accounts_snapshot,
+                         ledger_data=ledger_data)
+
+
+def funding_group(path, proposals, cfg, now, holdings_view=None, accounts_snapshot=None, *, ledger_data=None):
+    """Review simultaneous proposals against a single confirmed CNY ledger."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8")) if ledger_data is None else ledger_data
         confirmed_at = datetime.fromisoformat(data["confirmed_at"])
@@ -365,28 +370,38 @@ def funding(path, symbol, cfg, now, planned_cost, gap_loss, holdings_view=None, 
         if min(cash, exposure) < 0 or nav <= 0:
             return {"status": "PENDING_VERIFICATION", "reasons": ["MANUAL_BALANCES_REQUIRED"]}
 
-    instrument = cfg["universe"][symbol]
-    category = instrument["category"]
-    competing = [other for other, spec in cfg["universe"].items()
-                 if spec.get("replaces") == symbol or other == instrument.get("replaces")]
+    if pending_by_symbol is None and cfg["mode"] == "enabled" and committed:
+        return {"status": "PENDING_VERIFICATION", "reasons": ["PENDING_ORDER_SCOPE_REQUIRED"],
+                "positions_evidence": reconciliation, "account_evidence": account_evidence}
+    pending_categories = {}
+    stage_pending = committed if pending_by_symbol is None else sum(pending_by_symbol.values())
     if pending_by_symbol is None:
-        if cfg["mode"] == "enabled" and committed:
-            return {"status": "PENDING_VERIFICATION", "reasons": ["PENDING_ORDER_SCOPE_REQUIRED"],
-                    "positions_evidence": reconciliation, "account_evidence": account_evidence}
-        stage_pending = category_pending = committed
+        pending_categories = {key: committed for key in categories}
         pending_by_symbol = {}
     else:
-        stage_pending = sum(pending_by_symbol.values())
-        category_pending = sum(value for code, value in pending_by_symbol.items()
-                               if cfg["universe"][code]["category"] == category)
-    total = sum(categories.values()) + stage_pending
+        for code, value in pending_by_symbol.items():
+            category = cfg["universe"][code]["category"]
+            pending_categories[category] = pending_categories.get(category, 0) + value
+
+    planned_categories = {}
+    allocated = set(proposals)
+    allocated.update(code for code in invested if invested[code] or quantity(positions.get(code, 0))
+                     or pending_by_symbol.get(code, 0))
+    for code, (cost, _) in proposals.items():
+        category = cfg["universe"][code]["category"]
+        planned_categories[category] = planned_categories.get(category, 0) + cost
+    planned_cost = sum(cost for cost, _ in proposals.values())
+    gap_losses = [gap_loss for _, gap_loss in proposals.values()]
+
     reasons = []
-    if any(invested.get(other, 0) or float(positions.get(other, 0)) or pending_by_symbol.get(other, 0)
-           for other in competing):
+    if any((spec.get("replaces") in allocated and code in allocated
+            and (code in proposals or spec["replaces"] in proposals))
+           for code, spec in cfg["universe"].items()):
         reasons.append("COMPETING_GROWTH_ALLOCATION")
-    if total + planned_cost > min(cfg["stage_caps_cny"]["S1"], cfg["total_cap_cny"]):
+    if sum(categories.values()) + stage_pending + planned_cost > min(cfg["stage_caps_cny"]["S1"], cfg["total_cap_cny"]):
         reasons.append("SHARED_STAGE_BUDGET")
-    if categories[category] + category_pending + planned_cost > cfg["category_caps_cny"][category]:
+    if any(categories[category] + pending_categories.get(category, 0) + cost > cfg["category_caps_cny"][category]
+           for category, cost in planned_categories.items()):
         reasons.append("CATEGORY_BUDGET")
     if cash - committed - planned_cost < cfg["minimum_cash_cny"]:
         reasons.append("CASH_RESERVE")
@@ -394,8 +409,8 @@ def funding(path, symbol, cfg, now, planned_cost, gap_loss, holdings_view=None, 
         reasons.append("GLOBAL_EQUITY_CAP")
     if planned_cost > theme_room:
         reasons.append("THEME_BUDGET")
-    if gap_loss > min(unallocated_risk, nav * cfg["single_trade_loss_hard_cap"]) or (
-            open_risk + gap_loss > nav * cfg["open_loss_cap"]):
+    if (max(gap_losses) > nav * cfg["single_trade_loss_hard_cap"] or sum(gap_losses) > unallocated_risk
+            or open_risk + sum(gap_losses) > nav * cfg["open_loss_cap"]):
         reasons.append("LOSS_BUDGET")
     return {"status": "REJECTED" if reasons else "PASS", "reasons": reasons,
             "positions_evidence": reconciliation, "account_evidence": account_evidence}

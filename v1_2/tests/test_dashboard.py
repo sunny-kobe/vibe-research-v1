@@ -94,6 +94,8 @@ def test_dashboard_chromium_and_missing_fields(tmp_path, monkeypatch):
         "latest_valid_quote_at": "2026-12-01T16:15:00+08:00", "results": {"TEST-ETF": None},
         "calendar": {"CN": {"status": "RENEWAL_DUE", "verified_through": "2026-12-31"}},
         "quote_health": "PASS", "minute_health": "PASS", "strategy_readiness": "PARTIAL",
+        "s1_joint_funding": {"status": "REJECTED", "symbols": ["159915", "563360"],
+                             "reasons": ["SHARED_STAGE_BUDGET"]},
         "daily_trend": {"TEST-ETF": {"session_date": "2026-12-01",
                                     "stages": {"S2": {"status": "CANDIDATE"}, "S4": {"status": "UNKNOWN"}}}},
         "decision_reviews": {"status": "PARTIAL", "as_of_date": "2026-12-02", "due": 1,
@@ -124,6 +126,7 @@ def test_dashboard_chromium_and_missing_fields(tmp_path, monkeypatch):
         assert "A 股交易日历待续期，已核验至 2026-12-31" in page.locator("#monitor").inner_text()
         assert "决定复查 2026-12-02 · 今日 1 · 逾期 2 · 待到期 3 · 归档未核验 1" in page.locator("#monitor").inner_text()
         assert "报价 PASS · 分钟线 PASS · 策略证据 PARTIAL" in page.locator("#monitor").inner_text()
+        assert "S1 资金联审 159915 / 563360 · 待分配复核" in page.locator("#monitor").inner_text()
         assert "收盘诊断" in page.locator("#monitor").inner_text()
         assert "CANDIDATE" in page.locator("#monitor").inner_text()
         assert "10.00% / UNKNOWN" in page.locator("#backtests").inner_text()
