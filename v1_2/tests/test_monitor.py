@@ -753,3 +753,62 @@ def test_worker_persists_joint_funding_before_recording_simultaneous_signals(tmp
     second = worker.acquire(False)
     assert second["s1_joint_funding"]["status"] == "PASS"
     assert second["results"]["159915"]["stages"]["S1-A"]["funding"]["status"] == "PASS"
+
+
+def test_cross_round_joint_funding_suppresses_only_pending_old_pass_alerts(tmp_path, monkeypatch):
+    cfg = load_config()
+    cfg["universe"] = {code: cfg["universe"][code] for code in ("159915", "563360")}
+    now = datetime(2026, 12, 1, 10, 4, 30, tzinfo=CN)
+    signaling = "159915"
+    ledger = tmp_path / "ledger.json"
+    ledger.write_text(json.dumps({
+        "confirmed": True, "confirmed_at": now.isoformat(), "currency": "CNY",
+        "global_book_complete": True, "leverage": False, "fills": [], "positions": {},
+        "pending_cny": 0, "remaining_loss_budget_cny": 500, "open_risk_cny": 0,
+        "remaining_theme_budget_cny": 10000, "cash_cny": 30000,
+        "global_nav_cny": 100000, "global_equity_cny": 30000,
+    }))
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    def evaluate(symbol, *_):
+        if symbol != signaling:
+            return {"S1-A": {"status": "NO_SIGNAL"}}
+        return {path: {"status": "TECHNICAL_TRIGGER", "funding": {"status": "PASS", "reasons": []},
+                       "planned_cost_cny": 3000, "gap_loss_cny": 100,
+                       "invalidation": 9.9, "do_not_chase_above": 10.5}
+                for path in ("S1-A", "S1-B")}
+
+    monkeypatch.setattr("v1_2.monitor.datetime", Clock)
+    monkeypatch.setattr("v1_2.monitor.evaluate", evaluate)
+    monkeypatch.setattr(Monitor, "quotes", lambda *_: {})
+    monkeypatch.setattr(Monitor, "bars", lambda *_: (([], []), "fixture"))
+    paths = tmp_path / "events.db", ledger, tmp_path / "latest.json"
+    worker = Monitor(cfg, *paths)
+    assert "s1_joint_funding" not in worker.acquire(False)
+    with closing(connect(paths[0])) as db, db:
+        original = dict(db.execute("SELECT path,id FROM events"))
+        for uid in original.values():
+            queue(db, uid, "fixture funding passed", "SIGNAL", now.isoformat(),
+                  (now + timedelta(minutes=5)).isoformat())
+        db.execute("UPDATE outbox SET state='ACCEPTED' WHERE id=?", (original["S1-B"],))
+
+    now += timedelta(seconds=45)
+    signaling = "563360"
+    worker = Monitor(cfg, *paths)
+    next_round = worker.acquire(False)
+    assert next_round["s1_joint_funding"]["symbols"] == ["159915", "563360"]
+    assert next_round["s1_joint_funding"]["reasons"] == ["SHARED_STAGE_BUDGET"]
+    assert next_round["results"]["563360"]["stages"]["S1-A"]["funding"]["status"] == "PENDING_VERIFICATION"
+    with closing(connect(paths[0])) as db, db:
+        states = dict(db.execute("SELECT id,state FROM outbox"))
+        assert states == {original["S1-A"]: "SUPPRESSED", original["S1-B"]: "ACCEPTED"}
+        assert db.execute("SELECT state FROM delivery_attempts WHERE notification_id=?",
+                          (original["S1-A"],)).fetchone() == ("SUPPRESSED",)
+        worker.invalidate(db, "159915", quote(now, 9.8), now)
+
+    now += timedelta(minutes=5)
+    assert "s1_joint_funding" not in worker.acquire(False)

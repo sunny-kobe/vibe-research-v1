@@ -365,7 +365,7 @@ class Monitor:
                                          "bar_source": source, "bar_end": bar_end, "bar_round_id": source_round,
                                          "quote_source": packet.get("source")}
                 record["stages"], record["bar_end"] = stages, bar_end
-            joint_funding = self.review_joint_funding(results, stamp)
+            joint_funding = self.review_joint_funding(db, results, stamp) if cutoff else None
             for code, record in results.items():
                 if "bar_end" not in record:
                     continue
@@ -494,28 +494,51 @@ class Monitor:
     def unknown(reason):
         return {path: {"status": "UNKNOWN", "missing": [reason]} for path in ("S1-A", "S1-B")}
 
-    def review_joint_funding(self, results, stamp):
-        stages_by_symbol = {}
+    def review_joint_funding(self, db, results, stamp):
+        current = {}
         for symbol, record in results.items():
-            stages = [stage for stage in record.get("stages", {}).values()
-                      if stage["status"] == "TECHNICAL_TRIGGER" and stage["funding"]["status"] == "PASS"]
-            if stages:
-                stages_by_symbol[symbol] = stages
-        if len(stages_by_symbol) < 2:
+            for path, stage in record.get("stages", {}).items():
+                if stage["status"] == "TECHNICAL_TRIGGER" and stage["funding"]["status"] == "PASS":
+                    current[symbol, path] = stage
+
+        active = {}
+        pending_pass_ids = []
+        for uid, symbol, path, raw in db.execute(
+            """SELECT id,symbol,path,trigger FROM events
+               WHERE config_id=? AND closed_at IS NULL""", (self.config_id,),
+        ):
+            stage = json.loads(raw)
+            funding = stage["funding"]
+            if funding["status"] == "PASS":
+                pending_pass_ids.append(uid)
+            elif "SHARED_CANDIDATE_ALLOCATION_REQUIRED" not in funding.get("reasons", []):
+                continue
+            active[symbol, path] = stage
+
+        # A newer evaluation supersedes the archived estimate for the same path.
+        proposals = {}
+        for (symbol, _), stage in (active | current).items():
+            cost, loss = proposals.get(symbol, (0, 0))
+            proposals[symbol] = (max(cost, stage["planned_cost_cny"]), max(loss, stage["gap_loss_cny"]))
+        if len(proposals) < 2:
             return None
 
-        # S1-A and S1-B are alternative entries for the same symbol.
-        proposals = {symbol: (max(stage["planned_cost_cny"] for stage in stages),
-                              max(stage["gap_loss_cny"] for stage in stages))
-                     for symbol, stages in stages_by_symbol.items()}
         joint = funding_group(self.ledger, proposals, self.config, stamp, self.holdings_view, self.accounts_snapshot)
         if joint["status"] != "PASS":
-            for stages in stages_by_symbol.values():
-                for stage in stages:
-                    stage["funding"] = stage["funding"] | {
-                        "status": "PENDING_VERIFICATION",
-                        "reasons": ["SHARED_CANDIDATE_ALLOCATION_REQUIRED", *joint["reasons"]],
-                    }
+            reason = "SHARED_CANDIDATE_ALLOCATION_REQUIRED"
+            for stage in current.values():
+                stage["funding"] = stage["funding"] | {
+                    "status": "PENDING_VERIFICATION", "reasons": [reason, *joint["reasons"]],
+                }
+            detail = encode({"reason": reason, "funding_reasons": joint["reasons"]})
+            for uid in pending_pass_ids:
+                changed = db.execute(
+                    "UPDATE outbox SET state='SUPPRESSED', receipt=? WHERE id=? AND state='PENDING' AND kind='SIGNAL'",
+                    (detail, uid),
+                )
+                if changed.rowcount:
+                    db.execute("INSERT INTO delivery_attempts (notification_id,at,state,detail) VALUES (?,?,?,?)",
+                               (uid, stamp.isoformat(), "SUPPRESSED", detail))
         return {"status": joint["status"], "symbols": sorted(proposals), "reasons": joint["reasons"]}
 
     def trigger(self, db, code, path, cutoff, stamp, stage):
