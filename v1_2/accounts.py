@@ -219,6 +219,7 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
                     by_currency[currency] = native * rates[currency]
             values.update(
                 native_cash=native_cash, fx_rates=rates, mark_evidence=quote_evidence,
+                positions_by_account=reported_positions,
                 by_account=by_account, by_currency=by_currency,
                 marks_cny={symbol: price * rates[currency] for symbol, (price, currency) in quotes.items()
                            if currency in rates},

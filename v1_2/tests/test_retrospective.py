@@ -180,7 +180,8 @@ def test_revision_keeps_the_actual_outcome_separate_from_original_plan(case):
                         retrospective=closing / "outcome.json", now=NOW)
 
 
-def test_retrospective_cli_reads_actual_upstream_export_on_synthetic_trade(tmp_path, upstream_api):
+@pytest.mark.parametrize("exit_position", [False, True])
+def test_retrospective_cli_reads_actual_upstream_export_on_synthetic_trade(tmp_path, upstream_api, exit_position):
     from contextlib import closing
     from datetime import timedelta
     from http.client import HTTPConnection
@@ -216,28 +217,45 @@ def test_retrospective_cli_reads_actual_upstream_export_on_synthetic_trade(tmp_p
         response = client.getresponse()
         assert 200 <= response.status < 300
         response.read()
+        sale_time = execution_time + timedelta(minutes=10)
+        if exit_position:
+            client.request("POST", "/ledger/trade",
+                           json.dumps({"symbol": "159915", "type": "sell", "date": sale_time.date().isoformat(),
+                                       "account": "broker", "shares": 600, "price": 5.6, "fee": 12}),
+                           {"Authorization": f"Bearer {token_file.read_text().strip()}",
+                            "Content-Type": "application/json"})
+            response = client.getresponse()
+            assert 200 <= response.status < 300
+            response.read()
 
     official_view = ended / "upstream.json"
     evidence = export_holdings(token_file, official_view, port, "average")
     now = datetime.now(CN)
     assert evidence["as_of_date"] == now.date().isoformat()
     trades = json.loads(official_view.read_bytes())["trades"]
-    ledger_view(ended, "21832", {"159915": 600}, trades, "5.5", action_day=now.isoformat())
+    ledger_view(ended, "25180" if exit_position else "21832", {} if exit_position else {"159915": 600},
+                trades, "5.5", action_day=now.isoformat())
     ledger = json.loads((ended / "ledger.json").read_text())
     ledger["upstream_holdings_sha256"] = evidence["holdings_sha256"]
     dump(ended, "ledger.json", ledger)
     point = json.loads((ended / "point.json").read_text())
     point["holdings_view"] = "upstream.json"
     dump(ended, "point.json", point)
-    dump(ended, "execution.json", {"version": 1, "status": "CONFIRMED", "source_refs": ["synthetic-statement"],
-                                   "fills": [{"trade_id": trades[0]["id"], "executed_at": execution_time.isoformat(),
-                                              "source_ref": "synthetic-fill"}]})
+    by_type = {row["type"]: row["id"] for row in trades}
+    execution = {"version": 1, "status": "CONFIRMED", "source_refs": ["synthetic-statement"],
+                 "fills": [{"trade_id": by_type["buy"], "executed_at": execution_time.isoformat(),
+                            "source_ref": "synthetic-fill"}]}
+    if exit_position:
+        execution["exits"] = [{"trade_id": by_type["sell"], "executed_at": sale_time.isoformat(),
+                               "source_ref": "synthetic-sale"}]
+    dump(ended, "execution.json", execution)
     result = subprocess.run([executable, "-m", "v1_2.retrospective", str(decision), str(ended / "execution.json"),
                              "--opening", str(opened / "point.json"), "--closing", str(ended / "point.json")],
                             check=True, capture_output=True, text=True, timeout=10)
     report = json.loads(result.stdout)
     assert report["execution"]["status"] == "PARTIAL"
-    assert Decimal(report["attribution"]["pnl_cny"]) == 232
+    assert report["attribution"]["status"] == ("REALIZED" if exit_position else "MARK_TO_MARKET")
+    assert Decimal(report["attribution"]["pnl_cny"]) == (280 if exit_position else 232)
     assert report["evidence"]["closing"]["holdings_sha256"] == evidence["holdings_sha256"]
 
 
@@ -252,3 +270,38 @@ def test_mark_available_at_checkpoint_but_before_fill_cannot_value_new_lot(case)
     dump(closing, "ledger.json", ledger)
     with pytest.raises(AccountEvidenceError, match="ACCOUNT_SNAPSHOT_TIME_MISMATCH"):
         run(case)
+
+
+@pytest.mark.parametrize("sold,expected_status,expected_remaining", [
+    (100, "PARTIALLY_EXITED", 500),
+    (600, "REALIZED", 0),
+])
+def test_explicitly_linked_exits_use_net_proceeds_and_reconciled_inventory(
+        case, sold, expected_status, expected_remaining):
+    _, _, closing, fill, spec = case
+    sale = dict(fill, id="sale", shares=sold, date=CLOSE[:10], type="sell", price="5.5")
+    balance = Decimal("21832") + Decimal("5.5") * sold - 8
+    position = {"159915": expected_remaining} if expected_remaining else {}
+    ledger_view(closing, balance, position, [fill, sale], "5.5")
+    spec["exits"] = [{"trade_id": "sale", "executed_at": CLOSE, "source_ref": "synthetic-sale"}]
+    result = run(case)
+    assert result["execution"]["exits"][0]["net_proceeds_cny"] == Decimal("5.5") * sold - 8
+    assert result["attribution"]["status"] == expected_status
+    assert result["attribution"]["remaining_units"] == expected_remaining
+    assert result["attribution"]["pnl_cny"] == Decimal("224")
+    assert result["attribution"]["fees_cny"] == Decimal("16")
+    if not expected_remaining:
+        assert "closing_mark_cny" not in result["attribution"]
+
+
+def test_linked_exit_requires_complete_history_and_sale_fees(case):
+    _, _, closing, fill, spec = case
+    sale = dict(fill, id="sale", shares=100, date=CLOSE[:10], type="sell", price="5.5", fee=None)
+    ledger_view(closing, "22382", {"159915": 500}, [fill, sale], "5.5")
+    spec["exits"] = [{"trade_id": "sale", "executed_at": CLOSE, "source_ref": "synthetic-sale"}]
+    assert run(case)["attribution"]["reason"] == "EXIT_FEE_EVIDENCE_REQUIRED"
+
+    sale["fee"] = "8"
+    dividend = dict(fill, id="distribution", date=CLOSE[:10], type="dividend", amount="50")
+    ledger_view(closing, "22424", {"159915": 500}, [fill, sale, dividend], "5.5")
+    assert run(case)["attribution"]["reason"] == "UNLINKED_TRADE_OR_CORPORATE_ACTION"

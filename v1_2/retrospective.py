@@ -1,5 +1,6 @@
 """Reconcile explicitly linked fills to a private decision and marked account history."""
 import argparse
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, DecimalException
 from hashlib import sha256
@@ -54,7 +55,8 @@ def linked_trade_owners(archive, current_decision_id):
             record = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
             decision_id = record["decision_id"]
             report = record.get("retrospective", {}).get("report", {})
-            fills = report.get("execution", {}).get("fills", [])
+            execution = report.get("execution", {})
+            fills = [*execution.get("fills", []), *execution.get("exits", [])]
             if decision_id == current_decision_id:
                 continue
             for fill in fills:
@@ -72,7 +74,7 @@ def linked_trade_owners(archive, current_decision_id):
     return owners
 
 
-def link_fills(spec, candidates, after, through):
+def link_fills(spec, candidates, after, through, *, sell=False):
     if (type(spec.get("version")) is not int or spec["version"] != 1
             or spec.get("status") not in {"PENDING", "CONFIRMED", "CONFIRMED_NO_FILL"}
             or not isinstance(spec.get("fills"), list)):
@@ -102,8 +104,13 @@ def link_fills(spec, candidates, after, through):
         if units <= 0 or price <= 0 or (fee is not None and fee < 0):
             raise ValueError("EXECUTION_NUMBERS_INVALID")
         linked[ident] = {"trade_id": ident, "executed_at": at.isoformat(), "units": units,
-                         "price_cny": price, "fee_cny": fee, "debit_cny": units * price + fee if fee is not None else None,
-                         "source_ref": item["source_ref"]}
+                         "price_cny": price, "fee_cny": fee, "source_ref": item["source_ref"]}
+        if sell:
+            if fee is not None and fee > units * price:
+                raise ValueError("SALE_FEE_EXCEEDS_GROSS_PROCEEDS")
+            linked[ident]["net_proceeds_cny"] = units * price - fee if fee is not None else None
+        else:
+            linked[ident]["debit_cny"] = units * price + fee if fee is not None else None
     return sorted(linked.values(), key=lambda fill: (fill["executed_at"], fill["trade_id"]))
 
 
@@ -143,6 +150,48 @@ def compare_benchmark(baseline, fills, close, pnl):
         return {"status": "UNKNOWN", "reason": "BENCHMARK_OBSERVATIONS_OR_BASIS_UNVERIFIED"}
 
 
+def exit_attribution(fills, exits, trades, opening, ending, account, symbol, debit):
+    if opening["positions_by_account"].get((account, symbol), 0):
+        return {"status": "UNKNOWN", "reason": "PREEXISTING_POSITION_REQUIRES_LOT_RECONCILIATION"}
+    if {row["trade_id"] for row in (*fills, *exits)} != trades.keys():
+        return {"status": "UNKNOWN", "reason": "UNLINKED_TRADE_OR_CORPORATE_ACTION"}
+    if any(row["fee_cny"] is None for row in exits):
+        return {"status": "UNKNOWN", "reason": "EXIT_FEE_EVIDENCE_REQUIRED"}
+    buys = defaultdict(Decimal)
+    for row in fills:
+        buys[timestamp(row["executed_at"])] += row["units"]
+    sales = defaultdict(Decimal)
+    for row in exits:
+        sales[timestamp(row["executed_at"])] += row["units"]
+    if buys.keys() & sales.keys():
+        return {"status": "UNKNOWN", "reason": "EXIT_EXECUTION_ORDER_UNVERIFIED"}
+    remaining = Decimal(0)
+    for at in sorted(buys.keys() | sales.keys()):
+        remaining += buys.get(at, 0) - sales.get(at, 0)
+        if remaining < 0:
+            return {"status": "UNKNOWN", "reason": "SALE_PRECEDES_AVAILABLE_LOTS"}
+    if remaining != ending["positions_by_account"].get((account, symbol), 0):
+        return {"status": "UNKNOWN", "reason": "EXIT_QUANTITY_UNRECONCILED"}
+
+    net = sum(row["net_proceeds_cny"] for row in exits)
+    fees = sum(row["fee_cny"] for row in (*fills, *exits))
+    marked = Decimal(0)
+    mark_details = {}
+    if remaining:
+        mark = ending["marks_cny"].get(symbol)
+        evidence = ending["mark_evidence"].get(symbol)
+        latest_fill = max(timestamp(row["executed_at"]) for row in (*fills, *exits))
+        if mark is None or not evidence or timestamp(evidence["as_of"]) < latest_fill:
+            return {"status": "UNKNOWN", "reason": "CLOSING_MARK_MISSING_OR_PREDATES_EXECUTION"}
+        marked = remaining * mark
+        mark_details = {"closing_mark_cny": mark, "mark_evidence": evidence}
+    pnl = net + marked - debit
+    return {"status": "PARTIALLY_EXITED" if remaining else "REALIZED",
+            "scope": "LINKED_BUY_AND_SELL_EXECUTION_CNY", "pnl_cny": pnl, "return": pnl / debit,
+            "net_exit_proceeds_cny": net, "remaining_units": remaining, "remaining_value_cny": marked,
+            "fees_cny": fees, "fundamental_or_valuation_attribution": "UNKNOWN"} | mark_details
+
+
 def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAULT_CONFIG, benchmark=None,
                      decision_archive=None, now=None):
     now = now or datetime.now(timezone.utc)
@@ -174,6 +223,11 @@ def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAU
     new_rows = {ident: row for ident, row in scope_trades.items() if row["date"] >= after_day}
     candidates = {ident: row for ident, row in new_rows.items() if row["type"] == "buy"}
     fills = link_fills(spec, candidates, after, end_at)
+    exit_spec = spec.get("exits", [])
+    if not isinstance(exit_spec, list) or (exit_spec and not fills):
+        raise ValueError("EXIT_LINKS_REQUIRE_CONFIRMED_BUYS")
+    sales = {ident: row for ident, row in new_rows.items() if row["type"] == "sell"}
+    exits = link_fills(spec | {"fills": exit_spec}, sales, after, end_at, sell=True) if exit_spec else []
     out = {"version": 1, "decision_id": archived["decision_id"], "decision_revision": archived["revision"],
            "decision_sha256": decision_hash, "symbol": symbol, "track": archived["track"],
            "action": archived["decision"]["action"], "close_at": end_at.isoformat(),
@@ -190,7 +244,7 @@ def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAU
         return out
 
     owners = linked_trade_owners(decision_archive, archived["decision_id"])
-    duplicate_trade_ids = sorted({fill["trade_id"] for fill in fills if fill["trade_id"] in owners})
+    duplicate_trade_ids = sorted({fill["trade_id"] for fill in (*fills, *exits) if fill["trade_id"] in owners})
     if duplicate_trade_ids:
         out["execution"].update(status="PENDING_VERIFICATION", duplicate_trade_ids=duplicate_trade_ids,
                                  reason="TRADE_ID_ALREADY_LINKED_TO_OTHER_DECISION")
@@ -223,11 +277,23 @@ def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAU
         average_fill_cny=gross / units,
         slippage_to_assumed_price_cny=gross - planned_fill * units, review_flags=flags,
     )
+    if exits:
+        out["execution"]["exits"] = exits
     if not fees_known:
         out["attribution"]["reason"] = "EXECUTION_FEE_EVIDENCE_REQUIRED"
         return out
     if len(scope_trades) != len(new_rows):
         out["attribution"]["reason"] = "PRIOR_TRADE_BACKFILLED_AFTER_DECISION"
+        return out
+    if exits:
+        attribution = exit_attribution(fills, exits, new_rows, old, ending, account, symbol, debit)
+        out["attribution"] = attribution
+        if attribution["status"] != "UNKNOWN":
+            out["benchmark"] = compare_benchmark(benchmark, fills, end_at, attribution["pnl_cny"])
+            if benchmark is not None:
+                out["evidence"]["benchmark_input_sha256"] = input_digest(benchmark)
+                if out["benchmark"]["status"] == "MODELED":
+                    out["benchmark"]["actual_basis"] = "NET_SALE_PROCEEDS_HELD_AS_CASH_TO_CHECKPOINT"
         return out
     first_day = timestamp(fills[0]["executed_at"]).astimezone(CN).date().isoformat()
     if any(row["type"] in {"sell", "dividend", "split", "opening"} and row["date"] >= first_day
