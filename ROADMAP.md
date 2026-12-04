@@ -49,7 +49,7 @@
 
 - Dashboard 增加 `GET /api/monitor/status`、`GET /api/monitor/signals` 和 `GET /api/monitor/alerts`。接口只绑定回环服务器，使用现有报告和 SQLite 的只读连接，不增加账户写入、交易或通知发送能力。
 - `status` 保留健康状态、心跳年龄、规则版本、最新有效行情时间和数据质量状态。`signals` 将 S1-A、S1-B 与收盘 S2–S4 映射为稳定字段，缺失字段返回 `UNKNOWN`。`alerts` 只返回投递尝试的编号、时间、状态和回执详情。
-- 新增 Dashboard API 回归和实际本地进程 HTTP 核验。完整个人回归为 **138 passed、4 skipped**。真实本地进程返回现有报告的 `STALE` 状态和 7 个标的信号摘要，符合过期报告不伪装健康的规则。CI 需要在提交后复核。
+- 新增 Dashboard API 回归和实际本地进程 HTTP 核验。该轮完整个人回归为 **138 passed、4 skipped**，随后新增复查与公开风险接口后当前回归为 **139 passed、4 skipped**。真实本地进程返回现有报告的 `STALE` 状态和 7 个标的信号摘要，公开参考风险返回 `PARTIAL`，符合过期报告和覆盖缺口不伪装健康的规则。提交 `4aff3e6` 的 GitHub Actions `Verify V1.2` 已通过。
 - 该接口仍不等同于已完成 MCP 适配。账户、研究、决策和授权边界尚未作为独立只读资源开放，继续保留在 M14 的 PARTIAL 状态。
 
 - 同一回环 API 新增 `GET /api/monitor/reviews` 和 `GET /api/reference-risk`。前者只读当前报告中的决策复查计数，后者只读通过指针校验的公开参考风险报告，并以稳定字段返回集中度、波动、回撤、穿透覆盖和缺口。
