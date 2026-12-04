@@ -34,6 +34,10 @@ def connect(path):
         id INTEGER PRIMARY KEY, round_id TEXT, scope TEXT, source TEXT,
         at TEXT, status TEXT, reason TEXT, raw TEXT
     );
+    CREATE TABLE IF NOT EXISTS disclosures (
+        symbol TEXT NOT NULL, id TEXT NOT NULL, published TEXT NOT NULL, record TEXT NOT NULL,
+        PRIMARY KEY (symbol, id)
+    );
     CREATE TABLE IF NOT EXISTS evaluations (
         symbol TEXT, bar_end TEXT, config_id TEXT, result TEXT NOT NULL,
         PRIMARY KEY (symbol, bar_end, config_id)

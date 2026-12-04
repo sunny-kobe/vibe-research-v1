@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import signal
 import subprocess
@@ -18,6 +19,7 @@ from uuid import uuid4
 
 from .calendar import CN, HK, coverage, latest_complete_end, phase, previous_trading_day, sessions
 from .daily_trend import apply_hsidi_close, evaluate_daily_trend
+from .disclosures import refresh_disclosures
 from .market import (Quote, complete_bars, eastmoney_bars, eastmoney_quote, final_daily_bar,
                      quote_quality, tencent_bars, tencent_quotes)
 from .hk_breadth import fetch_close_breadth, fetch_live_members, fetch_live_roster, live_breadth
@@ -67,7 +69,7 @@ def health_snapshot(report, now, max_age_seconds):
 
 class Monitor:
     def __init__(self, config, db_path, ledger, report, holdings_view=None, accounts_snapshot=None,
-                 decision_archive=None):
+                 decision_archive=None, announcement_symbol=None):
         self.config = config
         self.params = config["engineering_assumptions"]
         self.universe = config["universe"]
@@ -80,6 +82,7 @@ class Monitor:
         self.holdings_view = holdings_view
         self.accounts_snapshot = accounts_snapshot
         self.decision_archive = decision_archive
+        self.announcement_symbol = announcement_symbol
 
     def source(self, scope, name, fn, validate, attempts):
         key = scope, name
@@ -437,6 +440,16 @@ class Monitor:
                 report["hk_live_breadth"] = hk_live
             if hk_iopv is not None:
                 report["hk_iopv_observation"] = hk_iopv
+            if self.announcement_symbol:
+                disclosure = previous.get("disclosure_watch", {})
+                checked = disclosure.get("checked_at")
+                if (disclosure.get("symbol") != self.announcement_symbol or not checked
+                        or stamp - datetime.fromisoformat(checked) >= timedelta(hours=1)):
+                    disclosure = refresh_disclosures(
+                        db, self.announcement_symbol, stamp, Path(self.db_path).parent / "announcement-sources",
+                        send_alerts=self.config["mode"] == "enabled",
+                    )
+                report["disclosure_watch"] = disclosure
             if self.decision_archive is not None:
                 agenda = scan_archive(self.decision_archive, stamp)
                 sync_local_events(db, agenda, stamp)
@@ -617,15 +630,18 @@ def main():
     parser.add_argument("--ledger", default=os.getenv("VIBE_LEDGER_PATH", ROOT / ".local" / "ledger.json"))
     parser.add_argument("--holdings-view", default=os.getenv("VIBE_HOLDINGS_VIEW"))
     parser.add_argument("--accounts-snapshot", default=os.getenv("VIBE_ACCOUNTS_SNAPSHOT"))
+    parser.add_argument("--announcement-symbol", default=os.getenv("VIBE_ANNOUNCEMENT_SYMBOL"))
     parser.add_argument("--decision-archive", type=Path, default=os.getenv("VIBE_DECISION_ARCHIVE"))
     parser.add_argument("--channel", choices=["off", "lark", "macos"], default=os.getenv("VIBE_NOTIFY_CHANNEL", "off"))
     parser.add_argument("--strict", action="store_true", help="health exits nonzero unless health_status is PASS")
     args = parser.parse_args()
     cfg = load_config(args.config)
+    if args.announcement_symbol and not re.fullmatch(r"6[0-9]{5}", args.announcement_symbol):
+        parser.error("--announcement-symbol requires a Shanghai-listed stock code")
     if args.action == "health":
         report = read_summary(args.db)
         health = {key: report.get(key) for key in ("run_id", "at", "status", "mode", "latest_valid_quote_at", "calendar", "decision_reviews",
-                   "quote_health", "minute_health", "strategy_readiness")}
+                   "quote_health", "minute_health", "strategy_readiness", "disclosure_watch")}
         health.update(health_snapshot(report, datetime.now(timezone.utc),
                                       cfg["engineering_assumptions"]["health_max_age_seconds"]))
         print(encode(health))
@@ -659,7 +675,7 @@ def main():
     if cfg["mode"] == "enabled" and args.channel != "lark":
         parser.error("enabled mode requires a configured idempotent Lark channel")
     monitor = Monitor(cfg, args.db, args.ledger, args.report, args.holdings_view, args.accounts_snapshot,
-                      args.decision_archive)
+                      args.decision_archive, args.announcement_symbol)
     stopped = Event()
     signal.signal(signal.SIGTERM, lambda *_: stopped.set())
     signal.signal(signal.SIGINT, lambda *_: stopped.set())

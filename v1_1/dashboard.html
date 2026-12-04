@@ -333,6 +333,7 @@ async function monitoring() {
   const healthy = Number.isFinite(age) && age >= 0 && age <= maxAge;
   const trend = Object.entries(report.daily_trend || {});
   const joint = report.s1_joint_funding;
+  const announcements = report.disclosure_watch;
   const hkClose = report.hk_close_breadth;
   const hkLive = report.hk_live_breadth;
   const hkIopv = report.hk_iopv_observation;
@@ -346,6 +347,10 @@ async function monitoring() {
     (reviews ? '<p>' + reviewText + '</p>' : '') +
     (report.quote_health ? '<p>报价 ' + esc(report.quote_health) +
       ' · 分钟线 ' + esc(report.minute_health) + ' · 策略证据 ' + esc(report.strategy_readiness) + '</p>' : '') +
+    (announcements ? '<h3>公告监控 ' + esc(announcements.symbol) + '</h3>' +
+      (announcements.status === 'PASS' ? table(['披露日', '公告', '类型'], rows(announcements.recent).map(item =>
+        [item.published_date, item.title, {REPORT: '财报', WATCH_ITEM: '关注公告', OTHER: '其他'}[item.classification]])) :
+        '<p>公告数据待核验</p>') : '') +
     (joint ? '<p>S1 资金联审 ' + esc(rows(joint.symbols).join(' / ')) + ' · ' +
       (joint.status === 'PASS' ? '通过' : '待分配复核') + '</p>' : '') +
     (hkLive ? '<p>恒生创新药指数盘中参与度 ' + (hkLive.status === 'PASS' ?
