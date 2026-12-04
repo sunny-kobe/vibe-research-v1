@@ -4,7 +4,7 @@ import json
 import pytest
 
 from v1_2.decision import record_decision, verify_revisions
-from v1_2.research_snapshot import build_snapshot, read_snapshot, write_snapshot
+from v1_2.research_snapshot import build_snapshot, compare_snapshots, read_snapshot, write_snapshot
 
 
 DONE = "2026-11-29T10:00:00+08:00"
@@ -37,6 +37,41 @@ def test_incomplete_run_and_capped_evidence_are_independent(tmp_path):
     path.write_text(path.read_text() + " ")
     with pytest.raises(ValueError, match="RESEARCH_SNAPSHOT_HASH_MISMATCH"):
         read_snapshot(path)
+
+
+def test_compare_archives_aligns_source_and_period_and_flags_unusable_evidence(tmp_path):
+    def archive(run, finish, entries, *, symbol="159915"):
+        manifest, report, evidence = batch()
+        instant = datetime.fromisoformat(finish)
+        manifest.update(run_id=run, finished_at=finish, symbol=symbol, evidence_count=len(entries))
+        report.update(run_id=run)
+        evidence.update(run_id=run, items=entries, total=len(entries))
+        return write_snapshot(build_snapshot(manifest, report, evidence, captured_at=instant + timedelta(hours=2)),
+                              tmp_path)
+
+    quote = {"id": "original", "field": "fund_nav", "period": "2026-11-29", "source": "provider-a",
+             "unit": "元", "value": 1, "fetched_at": "2026-11-29T12:30:00+08:00"}
+    early = "2026-11-29T13:00:00+08:00"
+    late = "2026-11-29T15:00:00+08:00"
+    previous = [quote, quote | {"id": "old-pb", "field": "pb"}]
+    revised = [quote | {"id": "updated", "value": 2},
+               quote | {"id": "separate-source", "source": "provider-b", "value": 3},
+               quote | {"id": "late-row", "field": "calendar", "fetched_at": "2026-11-29T15:10:00+08:00"},
+               quote | {"id": "conflict-a", "field": "pe"},
+               quote | {"id": "conflict-b", "field": "pe", "value": 3}]
+    old = archive("before", early, previous)
+    new = archive("after", late, revised)
+    result = compare_snapshots(old, new)
+    assert result["status"] == "PARTIAL"
+    assert result["counts"] == {"changed": 1, "added": 1, "removed": 1, "unchanged": 0}
+    assert result["unmatched_rows"] == {"earlier": 0, "later": 1}
+    assert result["conflicts"][0]["later_ids"] == ["conflict-a", "conflict-b"]
+    change = next(row for row in result["changes"] if row["kind"] == "changed")
+    assert change["earlier"]["value"] == 1 and change["later"]["value"] == 2
+    with pytest.raises(ValueError, match="RESEARCH_COMPARISON_REQUIRES_ORDERED_RUNS"):
+        compare_snapshots(new, old)
+    with pytest.raises(ValueError, match="RESEARCH_COMPARISON_SUBJECT_MISMATCH"):
+        compare_snapshots(old, archive("other", late, revised, symbol="512480"))
 
 
 @pytest.mark.parametrize(("patch", "error"), [

@@ -1,5 +1,6 @@
 """Capture validated upstream research and bind a decision to the captured version."""
 import argparse
+from collections import defaultdict
 from datetime import datetime, timezone
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException
@@ -18,6 +19,7 @@ RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 COMPLETE_CODE = {"complete": 0, "incomplete": 2}
 MAX_PAYLOAD = 16 * 1024 * 1024
+EVIDENCE_KEY = ("field", "period", "source", "endpoint", "unit", "currency", "adjustment", "record_key")
 
 
 def read_object(raw):
@@ -167,6 +169,74 @@ def decision_reference(path, symbol, recorded_at):
     return metadata
 
 
+def index_evidence(items, finished_at):
+    indexed = defaultdict(list)
+    skipped = 0
+    cutoff = timestamp(finished_at)
+    for row in items:
+        key = tuple(row[field] if row.get(field) is not None else "" for field in EVIDENCE_KEY)
+        if not isinstance(row.get("id"), str) or not row["id"] or row.get("value") is None or (
+                any(not isinstance(value, str) for value in key)
+                or any(not row.get(field) for field in ("field", "period", "source", "unit"))):
+            skipped += 1
+            continue
+        try:
+            fetched_at = timestamp(row["fetched_at"])
+            value = json.dumps(row["value"], sort_keys=True, ensure_ascii=False, allow_nan=False)
+        except (ValueError, KeyError, TypeError):
+            skipped += 1
+            continue
+        if fetched_at > cutoff:
+            skipped += 1
+            continue
+        indexed[key].append((row, value))
+    return indexed, skipped
+
+
+def compare_snapshots(earlier, later):
+    baseline, old = read_snapshot(earlier)
+    updated, new = read_snapshot(later)
+    if (old["symbol"], old["market"]) != (new["symbol"], new["market"]):
+        raise ValueError("RESEARCH_COMPARISON_SUBJECT_MISMATCH")
+    if old["run_id"] == new["run_id"] or timestamp(old["finished_at"]) >= timestamp(new["finished_at"]):
+        raise ValueError("RESEARCH_COMPARISON_REQUIRES_ORDERED_RUNS")
+
+    before, skipped_before = index_evidence(baseline["evidence"]["items"], old["finished_at"])
+    after, skipped_after = index_evidence(updated["evidence"]["items"], new["finished_at"])
+    changes, conflicts = [], []
+    counts = {"added": 0, "removed": 0, "changed": 0, "unchanged": 0}
+    for key in sorted(before.keys() | after.keys()):
+        previous_entries = before.get(key, [])
+        current_entries = after.get(key, [])
+        old_values = {value for _, value in previous_entries}
+        new_values = {value for _, value in current_entries}
+        identity = dict(zip(EVIDENCE_KEY, key, strict=True))
+        if len(old_values) > 1 or len(new_values) > 1:
+            conflicts.append(identity | {"earlier_ids": [row["id"] for row, _ in previous_entries],
+                                         "later_ids": [row["id"] for row, _ in current_entries]})
+            continue
+        if not previous_entries:
+            kind = "added"
+        elif not current_entries:
+            kind = "removed"
+        else:
+            kind = "unchanged" if old_values == new_values else "changed"
+        counts[kind] += 1
+        if kind != "unchanged":
+            earlier_row = previous_entries[0][0] if previous_entries else None
+            later_row = current_entries[0][0] if current_entries else None
+            changes.append(identity | {
+                "kind": kind,
+                "earlier": {"id": earlier_row["id"], "value": earlier_row["value"]} if earlier_row else None,
+                "later": {"id": later_row["id"], "value": later_row["value"]} if later_row else None,
+            })
+    coverage_limited = (old["evidence_scope"] != "COMPLETE" or new["evidence_scope"] != "COMPLETE"
+                        or skipped_before or skipped_after or conflicts)
+    return {"status": "PARTIAL" if coverage_limited else "COMPARED", "symbol": old["symbol"],
+            "earlier": old, "later": new, "counts": counts, "changes": changes, "conflicts": conflicts,
+            "unmatched_rows": {"earlier": skipped_before, "later": skipped_after}}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -177,8 +247,14 @@ def main():
     capture.add_argument("--archive", type=Path, default=ROOT / ".local" / "research")
     inspect = commands.add_parser("inspect")
     inspect.add_argument("snapshot", type=Path)
+    compare = commands.add_parser("compare")
+    compare.add_argument("earlier", type=Path)
+    compare.add_argument("later", type=Path)
     args = parser.parse_args()
     try:
+        if args.action == "compare":
+            print(encode(compare_snapshots(args.earlier, args.later)))
+            return
         if args.action == "capture":
             stored = write_snapshot(capture_snapshot(args.run_id, args.token_file, args.port), args.archive)
         else:

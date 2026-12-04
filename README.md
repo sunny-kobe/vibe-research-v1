@@ -466,6 +466,14 @@ revision=".local/decisions/decision-revision.json"
 python -m v1_2.decision verify "$revision" --research-archive .local/research
 ```
 
+可对照同标的、同市场且按完成时间排列的两次归档。
+
+```sh
+python -m v1_2.research_snapshot compare "$earlier_snapshot" "$later_snapshot"
+```
+
+比较按字段、期间、来源、端点、单位、币种、复权和记录键对齐。输出保留证据编号和数值，并把同口径冲突列为待核验。来源换了会产生对应证据的新增或移除。无法确认在各自研究结束之前取得的证据不参与数值比较。
+
 已通过校验的运行仍可能处于 `incomplete`。摘要分别保存运行状态、证据覆盖、缺失取数时间和运行结束后补取的条数。一份后来才归档的材料可以用于新版本，无法作为以前版本的已归档依据。内容指纹用于复核版本一致性。附加研究不改变原资金、风险或交易审批状态。
 
 ### 估值及长期收益情景
