@@ -152,7 +152,7 @@ def test_dashboard_chromium_and_missing_fields(tmp_path, monkeypatch):
         assert "8.60" in close_row.inner_text()
         a500_close = comparison.get_by_role("row").filter(has_text="563360").filter(has_text="2026-12-04")
         assert "0.19%（62 个收益观测）" in a500_close.inner_text()
-        assert "0.78%（19 个收益观测）" in close_row.inner_text()
+        assert "0.82%（58 个收益观测）" in close_row.inner_text()
         assert "10.00% / UNKNOWN" in page.locator("#backtests").inner_text()
         assert "NOT_VERIFIED" in page.locator("#shadow").inner_text()
         assert "S1-A" in page.locator("#shadow").inner_text()

@@ -19,10 +19,10 @@ TRACKING_ARCHIVE = Path(__file__).with_name("core-etf-tracking.json")
 TRACKING_INDEX = {"563360": ("000510", ".SH"), "159915": ("399006", ".SZ"), "520500": ("02198.00", ".SH")}
 
 
-def trading_days(start, end):
+def trading_days(start, end, market="CN"):
     day, last = date.fromisoformat(start), date.fromisoformat(end)
     while day <= last:
-        if sessions(day):
+        if sessions(day, market):
             yield day
         day += timedelta(days=1)
 
@@ -81,8 +81,15 @@ def tracking_error(archive, as_of, symbol, reported_benchmark):
     if fund["benchmark_symbol"] != code:
         raise ValueError("ETF_BENCHMARK_IDENTITY_MISMATCH")
     review = actions["funds"][symbol + suffix]
+    mainland = [day.isoformat() for day in trading_days(days[0], days[-1])]
+    if symbol == "520500":
+        hong_kong = {day.isoformat() for day in trading_days(days[0], days[-1], "HK")}
+        expected = [day for day in mainland if day in hong_kong]
+    else:
+        hong_kong = set(mainland)
+        expected = mainland
     if (len(days) < 3 or not actions["start"] <= days[0] <= days[-1] <= actions["end"]
-            or days != [day.isoformat() for day in trading_days(days[0], days[-1])]
+            or days != expected
             or review["cash_and_units_reviewed"] is not True or review["no_unit_changes"] is not True
             or any(days[0] <= event["ex_date"] <= days[-1] for event in review["events"])):
         raise ValueError("ETF_TRACKING_SAMPLE_SCOPE_MISMATCH")
@@ -101,12 +108,22 @@ def tracking_error(archive, as_of, symbol, reported_benchmark):
     benchmark = {day: benchmark_in_cny(values[day][1:]) for day in days}
     if min(nav.values()) <= 0:
         raise ValueError("ETF_TRACKING_SAMPLE_VALUE_INVALID")
-    spreads = [(nav[current] / nav[previous] - benchmark[current] / benchmark[previous]) * 100
-               for previous, current in zip(days, days[1:])]
+    mainland_pairs = set(zip(mainland, mainland[1:]))
+    hk_days = sorted(hong_kong)
+    shared_pairs = mainland_pairs & set(zip(hk_days, hk_days[1:]))
+    spreads, unmatched = [], []
+    for previous, current in zip(days, days[1:]):
+        if (previous, current) not in shared_pairs:
+            unmatched.append([previous, current])
+            continue
+        spreads.append((nav[current] / nav[previous] - benchmark[current] / benchmark[previous]) * 100)
+    if len(spreads) < 2:
+        raise ValueError("ETF_TRACKING_SAMPLE_SCOPE_MISMATCH")
     mean = sum(spreads) / len(spreads)
     daily_variance = sum((spread - mean) ** 2 for spread in spreads) / (len(spreads) - 1)
     return {"status": "MODELED", "start": days[0], "end": days[-1], "observations": len(spreads),
             "benchmark_symbol": code, "daily_tracking_error_pp": daily_variance.sqrt(),
+            "excluded_interval_endpoints": unmatched,
             "annualized_tracking_error_pp": (daily_variance * 252).sqrt(),
             "source_sha256": fund["benchmark_sha256"], "nav_source_sha256": fund["nav_source_sha256"],
             "fx_source_sha256": fund.get("fx_source_sha256"),
