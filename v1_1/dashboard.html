@@ -51,6 +51,7 @@
   <section class="card"><h2>信号历史</h2><div id="monitor-events" class="table-scroll" role="region" aria-label="信号历史" tabindex="0">读取中</div></section>
   <section class="card opportunity-card"><h2>机会与观察池</h2><div id="opportunities">读取中</div></section>
   <section class="grid table-scroll" id="cards" aria-label="研究摘要" tabindex="0"></section>
+  <section class="card"><h2>核心 ETF 披露对比</h2><div id="etf-comparison" class="table-scroll" role="region" aria-label="核心 ETF 披露对比" tabindex="0">读取中</div></section>
   <section class="card"><h2>ETF 回测</h2><div id="backtests" class="muted table-scroll" role="region" aria-label="回测明细" tabindex="0">读取中</div></section>
   <section class="card"><h2>S1–S4 Shadow Mode</h2><div id="shadow" class="muted table-scroll" role="region" aria-label="阶段诊断明细" tabindex="0">读取中</div></section>
   <section class="card"><h2>参考组合风险</h2><div id="risk" class="muted table-scroll" role="region" aria-label="参考风险明细" tabindex="0">读取中</div></section>
@@ -364,6 +365,25 @@ async function monitoring() {
       trend.map(([symbol, row]) => [symbol, row?.session_date, ...['S2', 'S3', 'S4'].map(key =>
         row?.stages?.[key]?.status)])) : ''));
 }
+async function renderEtfComparison() {
+  const payload = await get('/api/etf/comparison');
+  const funds = rows(payload?.funds);
+  const percent = value => Number(value).toFixed(2) + '%';
+  const gap = value => (Number(value) > 0 ? '+' : '') + Number(value).toFixed(2) + ' 个百分点';
+  if (payload?.status !== 'AVAILABLE' || !funds.length) {
+    render('etf-comparison', 'ETF 披露对比暂不可用');
+    return;
+  }
+  render('etf-comparison', table(['基金', '三个月净值收益', '基准收益', '跟踪差',
+    '业绩比较基准', '期末', '管理费年率', '托管费年率', '费率披露期末'], funds.map(fund => [
+    fund.symbol + ' ' + fund.name, percent(fund.fund_return_pct), percent(fund.benchmark_return_pct),
+    gap(fund.tracking_difference_pp), fund.benchmark, fund.report_period_end,
+    percent(fund.annual_management_fee_pct), percent(fund.annual_custody_fee_pct), fund.fee_report_period_end
+  ])) + '<details><summary>原始披露</summary><ul>' + funds.map(fund =>
+    '<li>' + esc(fund.symbol) + ' · <a href="' + esc(fund.return_source.source) +
+    '" target="_blank" rel="noopener noreferrer">收益报告</a> · <a href="' + esc(fund.fee_source.source) +
+    '" target="_blank" rel="noopener noreferrer">费率报告</a></li>').join('') + '</ul></details>');
+}
 async function renderSignalHistory() {
   const response = await fetch('/api/monitor/events', {
     cache: 'no-store', headers: {'X-Vibe-Local-View': 'monitor-events'}
@@ -389,6 +409,7 @@ const refreshMonitor = () => {
 select('refresh-market').addEventListener('click', refreshMarket);
 refreshMarket();
 renderPortfolio().catch(() => render('portfolio', '账户快照暂不可用'));
+renderEtfComparison().catch(() => render('etf-comparison', 'ETF 披露对比暂不可用'));
 renderOpportunities().catch(() => render('opportunities', '观察池暂不可用'));
 refreshMonitor();
 setInterval(refreshMonitor, 45000);

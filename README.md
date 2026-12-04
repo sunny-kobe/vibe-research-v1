@@ -306,6 +306,14 @@ python -m v1_2.accounts .local/accounts.json .local/holdings-snapshot.json .loca
 VIBE_HOLDINGS_VIEW=.local/holdings-snapshot.json VIBE_ACCOUNTS_SNAPSHOT=.local/accounts.json python -m v1_2.monitor once
 ```
 
+### 核心 ETF 披露对比
+
+Dashboard 的对比表列出三只核心 ETF 的三个月净值收益、各自业绩比较基准收益、跟踪差以及管理费和托管费年率。收益和费率各有报告期末及原始披露链接。跟踪差按同期净值收益减基准收益计算，日收益跟踪误差另需可对齐的净值和基准序列。
+
+```sh
+./scripts/vibe v1_2.etf_comparison --as-of 2026-12-05
+```
+
 ### 核心 ETF 参考组合的历史风险
 
 ```sh

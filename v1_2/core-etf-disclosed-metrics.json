@@ -1,0 +1,35 @@
+{
+  "563360": {
+    "name": "华泰柏瑞中证A500 ETF",
+    "benchmark": "中证A500指数收益率",
+    "fund_return_pct": "-14.39",
+    "benchmark_return_pct": "-14.96",
+    "reported_difference_pp": "0.57",
+    "return_page": 3,
+    "management_fee_pct": "0.15",
+    "custody_fee_pct": "0.05",
+    "fee_pages": [29, 30]
+  },
+  "159915": {
+    "name": "易方达创业板 ETF",
+    "benchmark": "创业板指数收益率",
+    "fund_return_pct": "-27.63",
+    "benchmark_return_pct": "-27.80",
+    "reported_difference_pp": "0.17",
+    "return_page": 4,
+    "management_fee_pct": "0.15",
+    "custody_fee_pct": "0.05",
+    "fee_pages": [27]
+  },
+  "520500": {
+    "name": "华泰柏瑞恒生创新药 ETF",
+    "benchmark": "恒生创新药指数收益率（使用估值汇率折算）",
+    "fund_return_pct": "16.83",
+    "benchmark_return_pct": "16.65",
+    "reported_difference_pp": "0.18",
+    "return_page": 4,
+    "management_fee_pct": "0.50",
+    "custody_fee_pct": "0.10",
+    "fee_pages": [30]
+  }
+}
