@@ -117,6 +117,7 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
         cash_by_currency = defaultdict(Decimal)
         native_cash = {}
         reported_positions = {}
+        sellable_positions = {}
         account_times = {}
         usable_cny = None
         snapshot_time = None
@@ -149,6 +150,15 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
                 units = quantity(raw_units)
                 if units:
                     reported_positions[account, position_code(symbol)] = units
+            sellable = record.get("sellable_positions", {})
+            if not isinstance(sellable, dict) or (sellable and scope[account] != "broker"):
+                raise ValueError("invalid sellable positions")
+            for symbol, raw_units in sellable.items():
+                key = account, position_code(symbol)
+                units = quantity(raw_units)
+                if units > reported_positions.get(key, 0) or key in sellable_positions:
+                    raise AccountEvidenceError("SELLABLE_QUANTITY_UNRECONCILED")
+                sellable_positions[key] = units
 
         if usable_cny is None and require_funding_account:
             raise AccountEvidenceError("FUNDING_ACCOUNT_CNY_CASH_MISSING")
@@ -219,7 +229,7 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
                     by_currency[currency] = native * rates[currency]
             values.update(
                 native_cash=native_cash, fx_rates=rates, mark_evidence=quote_evidence,
-                positions_by_account=reported_positions,
+                positions_by_account=reported_positions, sellable_units_by_account=sellable_positions,
                 by_account=by_account, by_currency=by_currency,
                 marks_cny={symbol: price * rates[currency] for symbol, (price, currency) in quotes.items()
                            if currency in rates},

@@ -1,4 +1,4 @@
-"""Review a hypothetical CNY purchase and record a human decision locally."""
+"""Review a hypothetical CNY trade and record a human decision locally."""
 import argparse
 from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
@@ -63,6 +63,12 @@ def build_review(checkpoint, policy_path, proposal, *, disclosures=None, config_
     symbol, track, units, fill, fee = proposal_fields(proposal)
     if (valuation_snapshot is None) != (research_snapshot is None):
         raise ValueError("REVIEW_VALUATION_AND_RESEARCH_REQUIRED")
+    side = proposal.get("side", "BUY")
+    if side not in {"BUY", "SELL"}:
+        raise ValueError("INVALID_PROPOSAL_SIDE")
+    selling = side == "SELL"
+    if selling and valuation_snapshot is not None:
+        raise ValueError("ENTRY_VALUATION_REQUIRES_BUY_PROPOSAL")
     cfg = load_config(config_path)
     window = timedelta(seconds=cfg["engineering_assumptions"]["ledger_max_age_seconds"])
     root = checkpoint.parent
@@ -76,13 +82,27 @@ def build_review(checkpoint, policy_path, proposal, *, disclosures=None, config_
     policy = json.loads(policy_raw, object_pairs_hook=unique_object)
     day = at.astimezone(CN).date()
 
-    debit = units * fill + fee
+    gross = units * fill
+    if selling and fee > gross:
+        raise ValueError("SALE_FEE_EXCEEDS_GROSS_PROCEEDS")
+    cash_delta = gross - fee if selling else -gross - fee
     mark = values["proposed_mark_cny"]
-    position_delta = units * mark
+    position_delta = -units * mark if selling else units * mark
     available = values["available_cny"]
-    remaining = available - pending - debit
+    remaining = available - pending + (0 if selling else cash_delta)
     stale = now - at > window
     cash_status = "UNKNOWN" if stale else "BREACH" if remaining < 0 else "PASS"
+    sale = None
+    can_project = values["cash_cny"] + cash_delta >= 0
+    if selling:
+        key = ledger["funding_account"], symbol
+        held = values["positions_by_account"].get(key, 0)
+        sellable = values["sellable_units_by_account"].get(key)
+        breached = units > held or (sellable is not None and units > sellable)
+        sale_status = "BREACH" if breached else "UNKNOWN" if stale or sellable is None else "PASS"
+        sale = {"status": sale_status, "account": key[0], "held_units": held, "sellable_units": sellable,
+                "holding_after_units": held - units if units <= held else None, "net_proceeds_cny": cash_delta}
+        can_project = can_project and units <= held
 
     positions = dict(values["positions_cny"])
     positions[CASH] = values["cash_cny"]
@@ -97,18 +117,18 @@ def build_review(checkpoint, policy_path, proposal, *, disclosures=None, config_
         account_leverage_evidence=True, drawdown=drawdown,
     )
     after = after_exposure = None
-    projected_nav = values["nav_cny"] + position_delta - debit
-    if positions[CASH] >= debit and projected_nav > 0:
+    projected_nav = values["nav_cny"] + position_delta + cash_delta
+    if can_project and projected_nav > 0:
         tactical_symbols = policy.get("tactical_symbols")
         tactical_weight = None
         if tactical_symbols is not None and "max_tactical_weight" in policy.get("limits", {}):
             tactical_value = sum(positions.get(key, 0) for key in set(tactical_symbols))
-            if track == "tactical":
+            if (selling and symbol in tactical_symbols) or (not selling and track == "tactical"):
                 tactical_value += position_delta
             tactical_weight = tactical_value / projected_nav
-        positions[CASH] -= debit
+        positions[CASH] += cash_delta
         positions[symbol] = positions.get(symbol, 0) + position_delta
-        currencies["CNY"] = currencies.get("CNY", 0) + position_delta - debit
+        currencies["CNY"] = currencies.get("CNY", 0) + position_delta + cash_delta
         offsets = {key: value for key, value in positions.items() if value}
         after_exposure = analyze(normalize_weights(offsets), funds, day, 120, sectors)
         after = evaluate_policy(
@@ -118,7 +138,7 @@ def build_review(checkpoint, policy_path, proposal, *, disclosures=None, config_
         )
 
     tactical = None
-    if track == "tactical":
+    if track == "tactical" and not selling:
         params = cfg["engineering_assumptions"]
         if symbol not in cfg["universe"] or cfg["universe"][symbol].get("role") == "watch" or units % params["minimum_lot"]:
             raise ValueError("INVALID_S1_SYMBOL_OR_LOT")
@@ -129,18 +149,19 @@ def build_review(checkpoint, policy_path, proposal, *, disclosures=None, config_
             exit_fee = amount(proposal.get("gap_exit_fee_cny", 0))
             if not 0 <= exit_price <= fill or exit_fee < 0:
                 raise ValueError("INVALID_GAP_EXIT_ASSUMPTION")
-            gap_loss = debit - units * exit_price + exit_fee
+            gap_loss = -cash_delta - units * exit_price + exit_fee
             tactical["gap_loss_cny"] = gap_loss
             tactical["funding"] = funding(
-                root / entry["ledger"], symbol, cfg, now, float(debit), float(gap_loss),
+                root / entry["ledger"], symbol, cfg, now, float(-cash_delta), float(gap_loss),
                 root / entry["holdings_view"], root / entry["accounts_snapshot"], ledger_data=ledger,
             )
 
     status = "PENDING_VERIFICATION"
     if cash_status == "BREACH" or after is None or after["status"] == "BREACH" or (
-            tactical and tactical["funding"]["status"] == "REJECTED"):
+            tactical and tactical["funding"]["status"] == "REJECTED") or (sale and sale["status"] == "BREACH"):
         status = "BLOCKED"
-    elif cash_status == "PASS" and after["status"] == "PASS" and tactical is None:
+    elif (cash_status == "PASS" and after["status"] == "PASS" and tactical is None
+          and (sale is None or sale["status"] == "PASS")):
         status = "REVIEW_READY"
     review = {"version": 1, "execution": "HYPOTHETICAL", "status": status, "symbol": symbol, "track": track,
             "generated_at": now.isoformat(), "evidence": evidence | {
@@ -149,7 +170,7 @@ def build_review(checkpoint, policy_path, proposal, *, disclosures=None, config_
             },
             "proposal": {"units": units, "fill_price_cny": fill, "fee_cny": fee, "marked_price_cny": mark},
             "cash": {"status": cash_status, "available_cny": available, "pending_cny": pending,
-                     "trade_debit_cny": debit, "after_pending_and_trade_cny": remaining},
+                     "after_pending_and_trade_cny": remaining},
             "projection": {"starting_nav_cny": values["nav_cny"], "projected_nav_cny": projected_nav if after else None,
                            "position_after_cny": positions.get(symbol, 0) if after else None,
                            "position_after_weight": positions[symbol] / projected_nav if after else None},
@@ -157,6 +178,12 @@ def build_review(checkpoint, policy_path, proposal, *, disclosures=None, config_
                        "drawdown_evidence": drawdown_evidence},
             "exposure": {"before": before_exposure, "after": after_exposure, "evidence": disclosure_evidence},
             "tactical": tactical}
+    if sale is None:
+        review["cash"]["trade_debit_cny"] = -cash_delta
+    else:
+        review["side"] = side
+        review["sale"] = sale
+        review["cash"]["proceeds_in_available_cash"] = False
     if valuation_snapshot is not None:
         review["entry_valuation"] = entry_valuation(valuation_snapshot, research_snapshot, symbol,
                                                      review["proposal"], now)
@@ -171,7 +198,7 @@ def record_decision(review_path, note, archive, *, previous=None, retrospective=
     if review.get("execution") != "HYPOTHETICAL" or review.get("status") not in {
         "REVIEW_READY", "BLOCKED", "PENDING_VERIFICATION"
     } or type(review.get("version")) is not int or review["version"] != 1:
-        raise ValueError("VALID_BUY_REVIEW_REQUIRED")
+        raise ValueError("VALID_TRADE_REVIEW_REQUIRED")
     symbol, track = review["symbol"], review["track"]
     position_code(symbol)
     if track not in {"strategic", "tactical"}:

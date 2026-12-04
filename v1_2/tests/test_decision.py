@@ -172,3 +172,64 @@ def test_preview_record_and_verify_cli_with_reconciled_synthetic_source(tmp_path
     path = json.loads(archived.stdout)["revision_file"]
     verified = subprocess.run(cli + ["verify", path], check=True, capture_output=True, text=True, timeout=10)
     assert json.loads(verified.stdout)["status"] == "VERIFIED"
+
+
+def add_sale_position(files, sellable):
+    view = json.loads((files / "view.json").read_text())
+    view["holdings"] = [{"symbol": "159915", "shares": 900}]
+    view["trades"] = [
+        {"id": ident, "symbol": "159915", "account": account, "type": "opening",
+         "date": "2026-11-30", "created_at": AT, "shares": units}
+        for ident, account, units in (("base", "broker", 300), ("other", "broker2", 600))
+    ]
+    view_hash = dump(files, "view.json", view)
+    snapshot = json.loads((files / "snapshot.json").read_text())
+    broker = snapshot["accounts"]["broker"]
+    broker["positions"]["159915"] = 300
+    if sellable is not None:
+        broker["sellable_positions"] = {"159915": sellable}
+    snapshot["accounts"]["broker2"] = {
+        **broker, "positions": {"159915": 600}, "cash": {}, "sellable_positions": {"159915": 600},
+    }
+    snapshot_hash = dump(files, "snapshot.json", snapshot)
+    ledger = json.loads((files / "ledger.json").read_text())
+    ledger["positions"] = {"159915": 900}
+    ledger["account_scope"]["broker2"] = "broker"
+    ledger["upstream_holdings_sha256"] = view_hash
+    ledger["account_snapshot_sha256"] = snapshot_hash
+    dump(files, "ledger.json", ledger)
+
+
+@pytest.mark.parametrize(("sellable", "units", "status"), [
+    (200, 200, "REVIEW_READY"),
+    (None, 200, "PENDING_VERIFICATION"),
+    (100, 200, "BLOCKED"),
+    (200, 400, "BLOCKED"),
+])
+def test_sale_preview_reconciles_sellable_units_in_the_selected_account(files, sellable, units, status):
+    add_sale_position(files, sellable)
+    review = build_review(files / "point.json", files / "policy.json",
+                          {"side": "SELL", "symbol": "159915", "track": "strategic",
+                           "units": units, "fill_price_cny": "5.10", "fee_cny": "5"}, now=NOW)
+    assert review["status"] == status
+    assert review["sale"]["held_units"] == 300
+    assert review["sale"]["sellable_units"] == sellable
+    assert review["cash"]["after_pending_and_trade_cny"] == 23000
+    assert review["cash"]["proceeds_in_available_cash"] is False
+    if units == 200:
+        assert review["sale"]["net_proceeds_cny"] == 1015
+        assert review["projection"]["starting_nav_cny"] == 44500
+        assert review["projection"]["projected_nav_cny"] == 44515
+        assert review["projection"]["position_after_cny"] == 3500
+    else:
+        assert review["projection"]["projected_nav_cny"] is None
+
+
+def test_sale_snapshot_rejects_sellable_units_exceeding_confirmed_position(files):
+    from v1_2.accounts import AccountEvidenceError
+
+    add_sale_position(files, 301)
+    with pytest.raises(AccountEvidenceError, match="SELLABLE_QUANTITY_UNRECONCILED"):
+        build_review(files / "point.json", files / "policy.json",
+                     {"side": "SELL", "symbol": "159915", "track": "strategic",
+                      "units": 200, "fill_price_cny": "5.10", "fee_cny": "5"}, now=NOW)

@@ -198,7 +198,8 @@ def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAU
     archived, decision_hash = read_verified_revision(decision_path)
     symbol = position_code(archived["symbol"])
     review = archived["review"]
-    if not symbol.isdecimal() or review["symbol"] != symbol or review["execution"] != "HYPOTHETICAL":
+    if (not symbol.isdecimal() or review["symbol"] != symbol or review["execution"] != "HYPOTHETICAL"
+            or review.get("side", "BUY") != "BUY"):
         raise ValueError("CNY_BUY_REVIEW_REQUIRED")
     cfg = load_config(config_path)
     config_digest = sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
