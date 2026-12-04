@@ -19,7 +19,7 @@ fi
 
 if [ "$#" -eq 0 ]; then
   echo "Usage: ./scripts/vibe <alias|python-module> [args...]" >&2
-  echo "Aliases: start, stop, health, monitor, dashboard, mcp, audit, replay, test" >&2
+  echo "Aliases: start, stop, supervise, health, monitor, dashboard, mcp, audit, replay, test" >&2
   exit 2
 fi
 
@@ -90,6 +90,10 @@ case "$1" in
   health)
     shift
     exec "$PYTHON" -m v1_2.monitor health "$@"
+    ;;
+  supervise)
+    shift
+    exec "$PYTHON" -m v1_2.supervisor "$@"
     ;;
   monitor)
     shift
