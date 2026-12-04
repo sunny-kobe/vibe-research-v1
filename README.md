@@ -306,6 +306,14 @@ python -m v1_2.accounts .local/accounts.json .local/holdings-snapshot.json .loca
 VIBE_HOLDINGS_VIEW=.local/holdings-snapshot.json VIBE_ACCOUNTS_SNAPSHOT=.local/accounts.json python -m v1_2.monitor once
 ```
 
+### 核心 ETF 参考组合的历史风险
+
+```sh
+./scripts/vibe v1_1.portfolio_risk --core --start 2026-09-01 --end 2026-12-04 --out work/core-etf-risk
+```
+
+报告按假设固定权重计算 563360、159915 和 520500 的相关性与方差贡献。使用共有且完整的沪深交易日，记录每只 ETF 的腾讯原始响应指纹。腾讯未返回前复权序列时标记其普通日线口径。报告使用价格收益，完整现金分派和实际账户风险仍待核验。
+
 ### 历史净值与投资收益
 
 把各估值时点的上游持仓视图、账户快照和已绑定指纹的确认台账归档在私有目录。现金流水用下列标准 CSV 表头，可由银行或券商账单整理。命令输出为本地私人数据。

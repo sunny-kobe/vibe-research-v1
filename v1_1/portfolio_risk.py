@@ -6,15 +6,17 @@ ETF 底层成分端点缺失时只输出直接持仓风险，并明确穿透缺�
 
 from __future__ import annotations
 
+import argparse
+from hashlib import sha256
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pandas as pd
 
-from v1_2.calendar import CN
+from v1_2.calendar import CN, sessions
 from v1_2.exposure import REFERENCE as DISCLOSURE_REFERENCE, disclosure_report, normalize_weights
 
 from .etf_backtest import MemoryLoader
@@ -27,6 +29,57 @@ from backtest.risk_xray import compute_risk_xray  # noqa: E402
 
 
 REFERENCE = {symbol: float(weight) for symbol, weight in DISCLOSURE_REFERENCE.items()}
+
+
+CORE_REFERENCE = {"563360.SH": 0.40, "159915.SZ": 0.40, "520500.SH": 0.20}
+
+
+def run_core_reference(start, end, out_root, *, loader=None, now=None):
+    """Compute risk for a fixed-weight CNY ETF example on verified shared sessions."""
+    today = (now or datetime.now(timezone.utc)).astimezone(CN).date()
+    if start > end or end >= today:
+        raise ValueError("CORE_RISK_REQUIRES_COMPLETED_HISTORICAL_DATES")
+    expected = pd.DatetimeIndex([stamp for stamp in pd.date_range(start, end)
+                                if sessions(stamp.date())])
+    if len(expected) < 30:
+        raise ValueError("CORE_RISK_REQUIRES_30_SESSIONS")
+    loader = loader or MemoryLoader(out_root / "data", {"start": str(start), "end": str(end)})
+    closes = {}
+    provenance = {}
+    for symbol in CORE_REFERENCE:
+        frame = loader._load(symbol).loc[str(start):str(end)]
+        history = frame["technical_close"]
+        if not history.index.equals(expected) or not history.between(0, float("inf"), inclusive="neither").all():
+            raise ValueError(f"CORE_RISK_INCOMPLETE_SESSION_COVERAGE:{symbol}")
+        closes[symbol] = history
+        metadata = loader.metadata[symbol]
+        source_dir = loader.out_dir / symbol.replace(".", "_") / "qfq"
+        refs = {Path(ref).name for ref in metadata["raw_refs"]}
+        documents = [path for path in source_dir.glob("*/raw/*")
+                     if path.name in refs and path.name.startswith("tencent_")]
+        if len(documents) != 1:
+            raise ValueError(f"CORE_RISK_PRICE_BASIS_UNVERIFIED:{symbol}")
+        source = documents[0].read_bytes()
+        provider_symbol = MemoryLoader._cn_symbol(symbol)
+        series = json.loads(source)["data"][provider_symbol]
+        if series.get("qfqday"):
+            basis = "TENCENT_QFQ_DAY"
+        elif series.get("day") and history.eq(frame["close"]).all():
+            basis = "TENCENT_DAY_FALLBACK"
+        else:
+            raise ValueError(f"CORE_RISK_PRICE_BASIS_UNVERIFIED:{symbol}")
+        provenance[symbol] = {**metadata, "price_basis": basis, "raw_response_sha256": sha256(source).hexdigest()}
+
+    result = {
+        "status": "PASS", "portfolio_kind": "FIXED_WEIGHT_REFERENCE", "currency": "CNY",
+        "price_basis": "TENCENT_ETF_PRICE_RETURNS_WITH_PER_SYMBOL_ADJUSTMENT",
+        "risk_xray": compute_risk_xray(pd.DataFrame(closes), CORE_REFERENCE),
+        "provenance": provenance,
+    }
+    out_root.mkdir(parents=True, exist_ok=True)
+    (out_root / "core-reference-risk.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    return result
 
 
 def aggregate_risk_status(direct: str, lookthrough: str, overlap: str, currency: str) -> str:
@@ -82,5 +135,21 @@ def run_reference(weights: dict[str, float] | None = None, out_root: Path | None
     return result
 
 
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--core", action="store_true", help="analyze the CNY core ETF example")
+    parser.add_argument("--start", type=date.fromisoformat)
+    parser.add_argument("--end", type=date.fromisoformat)
+    parser.add_argument("--out", type=Path, default=ROOT / "work" / "v1_1_risk")
+    args = parser.parse_args()
+    if args.core:
+        if args.start is None or args.end is None:
+            parser.error("--core requires --start and --end")
+        result = run_core_reference(args.start, args.end, args.out)
+    else:
+        result = run_reference(out_root=args.out)
+    print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+
+
 if __name__ == "__main__":
-    print(json.dumps(run_reference(), ensure_ascii=False, indent=2, default=str))
+    main()
