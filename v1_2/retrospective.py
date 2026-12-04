@@ -1,5 +1,6 @@
 """Reconcile explicitly linked fills to a private decision and marked account history."""
 import argparse
+from csv import Error as CashJournalCsvError
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, DecimalException, ROUND_HALF_UP
@@ -13,6 +14,7 @@ from v1_1.runtime import PRODUCT_ROOT
 from .accounts import AccountEvidenceError, amount, read_checkpoint, timestamp, unique_object
 from .calendar import CN
 from .decision import read_verified_revision
+from .performance import load_reconciled_journal
 from .portfolio import position_code
 from .state import encode
 from .strategy import DEFAULT_CONFIG, load_config
@@ -245,8 +247,43 @@ def account_sale_costs(method, fills, ledger, account, symbol):
             "sale_costs": breakdown}
 
 
+def sale_settlement(manifest, sales, account, opening, closing, window, now):
+    try:
+        report, flows = load_reconciled_journal(manifest, window, now, include_xirr=False)
+        points = {row["at"]: row for row in report["checkpoints"]}
+        for boundary in (opening, closing):
+            point = points[boundary["checkpoint_at"]]
+            if any(point.get(key) != value for key, value in boundary.items() if key != "checkpoint_at"):
+                raise ValueError("SETTLEMENT_CHECKPOINT_FINGERPRINT_MISMATCH")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, DecimalException, CashJournalCsvError) as exc:
+        reason = str(exc)
+        return {"status": "UNKNOWN", "reason": reason if re.fullmatch(r"[A-Z][A-Z0-9_]{2,80}", reason)
+                else "SETTLEMENT_CASH_JOURNAL_UNVERIFIED"}
+
+    through = timestamp(closing["checkpoint_at"])
+    movements = {row.trade_id: row for row in flows if row.trade_id}
+    matched, unresolved = [], {}
+    for sale in sales:
+        ident = sale["trade_id"]
+        movement = movements.get(ident)
+        if sale["net_proceeds_cny"] is None:
+            unresolved[ident] = "SALE_FEE_EVIDENCE_REQUIRED"
+        elif movement is None or movement.at > through:
+            unresolved[ident] = "CASH_POSTING_UNAVAILABLE_AT_CLOSE"
+        elif (movement.account != account or movement.currency != "CNY"
+              or movement.amount != sale["net_proceeds_cny"] or movement.at < timestamp(sale["executed_at"])):
+            unresolved[ident] = "CASH_POSTING_DOES_NOT_MATCH_SALE"
+        else:
+            matched.append({"trade_id": ident, "cash_movement_id": movement.id,
+                            "posted_at": movement.at.isoformat(), "amount_cny": movement.amount,
+                            "source_ref": movement.source_ref})
+    return {"status": "RECONCILED" if not unresolved else "PARTIAL" if matched else "UNKNOWN",
+            "cash_journal_sha256": report["cash_journal_sha256"], "postings": matched,
+            "posted_cny": sum(row["amount_cny"] for row in matched), "unresolved": unresolved}
+
+
 def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAULT_CONFIG, benchmark=None,
-                     decision_archive=None, now=None):
+                     decision_archive=None, settlement_history=None, now=None):
     now = now or datetime.now(timezone.utc)
     archived, decision_hash = read_verified_revision(decision_path)
     symbol = position_code(archived["symbol"])
@@ -310,6 +347,10 @@ def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAU
         out["attribution"]["reason"] = "TRADE_ID_ALREADY_LINKED_TO_OTHER_DECISION"
         return out
 
+    sale_fills = fills if selling else exits
+    if sale_fills and settlement_history is not None:
+        out["settlement"] = sale_settlement(settlement_history, sale_fills, account, start_evidence, end_evidence,
+                                            window, now)
     units = sum(row["units"] for row in fills)
     gross = sum(row["units"] * row["price_cny"] for row in fills)
     fees_known = all(row["fee_cny"] is not None for row in fills)
@@ -445,13 +486,14 @@ def main():
     parser.add_argument("--opening", type=Path, required=True)
     parser.add_argument("--closing", type=Path, required=True)
     parser.add_argument("--benchmark", type=Path)
+    parser.add_argument("--settlement-history", type=Path)
     parser.add_argument("--decision-archive", type=Path)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     args = parser.parse_args()
     try:
         report = review_execution(args.decision, args.opening, args.closing, read_json(args.execution),
                                   config_path=args.config, benchmark=read_json(args.benchmark) if args.benchmark else None,
-                                  decision_archive=args.decision_archive)
+                                  decision_archive=args.decision_archive, settlement_history=args.settlement_history)
         print(encode(report))
     except AccountEvidenceError as exc:
         parser.exit(1, f"account evidence unavailable: {exc}\n")

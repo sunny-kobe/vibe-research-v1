@@ -38,6 +38,8 @@ class Flow:
     amount: Decimal
     pair: str | None
     fx: Decimal | None
+    source_ref: str = ""
+    trade_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -52,7 +54,7 @@ class Checkpoint:
 def read_journal(raw, max_age):
     reader = csv.DictReader(StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
     fields = reader.fieldnames or []
-    if set(fields) != CSV_FIELDS or len(fields) != len(set(fields)):
+    if set(fields) not in (CSV_FIELDS, CSV_FIELDS | {"trade_id"}) or len(fields) != len(set(fields)):
         raise PerformanceEvidenceError("CASH_JOURNAL_HEADER_INVALID")
     for row in reader:
         if None in row or any(v is None for v in row.values()):
@@ -76,8 +78,11 @@ def read_journal(raw, max_age):
                 fx = amount(row["fx_cny_per_unit"])
         elif row["fx_cny_per_unit"] or row["fx_as_of"] or row["fx_source_ref"]:
             raise PerformanceEvidenceError("INTERNAL_MOVEMENT_FX_FIELDS_MUST_BE_EMPTY")
+        trade_id = row.get("trade_id") or None
+        if trade_id and row["kind"] != "trade":
+            raise PerformanceEvidenceError("CASH_TRADE_ID_REQUIRES_TRADE_KIND")
         yield Flow(row["id"], at, row["account"], row["currency"], row["kind"],
-                   amount(row["amount"]), row["pair"] or None, fx)
+                   amount(row["amount"]), row["pair"] or None, fx, row["source_ref"], trade_id)
 
 
 def group_journal(points, flows, scope):
@@ -85,7 +90,7 @@ def group_journal(points, flows, scope):
     if len(times) < 2 or any(a >= b for a, b in zip(times, times[1:])):
         raise PerformanceEvidenceError("CHECKPOINTS_MUST_BE_STRICTLY_ORDERED")
     periods = [[] for _ in times[:-1]]
-    seen, pairs = set(), defaultdict(list)
+    seen, seen_trades, pairs = set(), set(), defaultdict(list)
     for entry in flows:
         kind = entry.kind
         if not entry.id or entry.id in seen:
@@ -95,6 +100,10 @@ def group_journal(points, flows, scope):
             raise PerformanceEvidenceError("CASH_MOVEMENT_OUTSIDE_SCOPE")
         if kind not in SIGN and kind != "trade":
             raise PerformanceEvidenceError("CASH_MOVEMENT_KIND_INVALID")
+        if entry.trade_id:
+            if entry.trade_id in seen_trades or kind != "trade":
+                raise PerformanceEvidenceError("CASH_TRADE_ID_DUPLICATE_OR_INVALID")
+            seen_trades.add(entry.trade_id)
         if not entry.amount or (kind in SIGN and entry.amount * SIGN[kind] < 0):
             raise PerformanceEvidenceError("CASH_MOVEMENT_SIGN_INVALID")
         if kind in EXTERNAL and (entry.fx is None or entry.fx <= 0 or
@@ -201,7 +210,7 @@ def build_report(points, flows, scope, *, include_xirr=True):
     }
 
 
-def load_report(manifest_path, max_age, now, *, include_xirr=True):
+def load_reconciled_journal(manifest_path, max_age, now, *, include_xirr=True):
     root = manifest_path.parent
     manifest = json.loads(manifest_path.read_bytes(), object_pairs_hook=unique_object)
     if type(manifest["version"]) is not int or manifest["version"] != 1 or manifest["journal_confirmed"] is not True:
@@ -218,8 +227,14 @@ def load_report(manifest_path, max_age, now, *, include_xirr=True):
             raise PerformanceEvidenceError("CHECKPOINT_ACCOUNT_SCOPE_CHANGED")
         scope = point_scope
         points.append(Checkpoint(at, values["nav_cny"], values["native_cash"], values["fx_rates"], evidence))
-    report = build_report(points, list(read_journal(journal, max_age)), scope, include_xirr=include_xirr)
-    return {**report, "cash_journal_sha256": journal_hash}
+    flows = list(read_journal(journal, max_age))
+    report = build_report(points, flows, scope, include_xirr=include_xirr)
+    return {**report, "cash_journal_sha256": journal_hash}, flows
+
+
+def load_report(manifest_path, max_age, now, *, include_xirr=True):
+    report, _ = load_reconciled_journal(manifest_path, max_age, now, include_xirr=include_xirr)
+    return report
 
 
 def main():

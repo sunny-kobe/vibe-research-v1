@@ -348,10 +348,45 @@ def test_linked_sale_reconciles_execution_against_reduce_decision(case):
                    "--opening", str(opening / "point.json"), "--closing", str(closing / "point.json")],
                   check=True, capture_output=True, text=True, timeout=10)
     assert json.loads(cli.stdout) == json.loads(json.dumps(result, default=str))
+    header = "id,at,account,currency,kind,amount,pair,source_ref,fx_cny_per_unit,fx_as_of,fx_source_ref,trade_id"
+    cash = closing / "cash.csv"
+    cash.write_text(header + f"\npayment,{CLOSE},broker,CNY,trade,498,,statement-123,,,,sale\n")
+    points = []
+    for root in (opening, closing):
+        point = json.loads((root / "point.json").read_bytes())
+        for key in ("ledger", "holdings_view", "accounts_snapshot"):
+            point[key] = str(root / point[key])
+        points.append(point)
+    manifest = {"version": 1, "journal_confirmed": True, "cash_journal": cash.name,
+                "cash_journal_sha256": sha256(cash.read_bytes()).hexdigest(), "checkpoints": points}
+    dump(closing, "settlement.json", manifest)
+    settled_cli = run_cli([executable, "-m", "v1_2.retrospective", str(decision), str(closing / "execution.json"),
+                           "--opening", str(opening / "point.json"), "--closing", str(closing / "point.json"),
+                           "--settlement-history", str(closing / "settlement.json")],
+                          check=True, capture_output=True, text=True, timeout=10)
+    result = json.loads(settled_cli.stdout)
+    assert result["settlement"]["status"] == "RECONCILED"
+    assert Decimal(result["settlement"]["posted_cny"]) == 498
+    assert result["settlement"]["postings"][0]["source_ref"] == "statement-123"
     outcome = dump(closing, "outcome.json", result)
     revised = record_decision(opening / "review.json", note() | {"action": "HOLD"}, archive,
                               previous=decision, retrospective=closing / "outcome.json", now=NOW)
     assert json.loads(revised.read_bytes())["retrospective"]["sha256"] == outcome
+    cash.write_text(header + f"\npayment,{CLOSE},broker,CNY,trade,498,,statement-123,,,,different-trade\n")
+    assert run(sold_case, settlement_history=closing / "settlement.json")["settlement"]["reason"] == (
+        "CASH_JOURNAL_FINGERPRINT_MISMATCH"
+    )
+    manifest["cash_journal_sha256"] = sha256(cash.read_bytes()).hexdigest()
+    dump(closing, "settlement.json", manifest)
+    unresolved = run(sold_case, settlement_history=closing / "settlement.json")["settlement"]
+    assert unresolved["status"] == "UNKNOWN"
+    assert unresolved["unresolved"] == {"sale": "CASH_POSTING_UNAVAILABLE_AT_CLOSE"}
+    cash.write_text(header + f"\npayment,{CLOSE},broker,CNY,trade,497,,statement-123,,,,sale\n"
+                    f"offset,{CLOSE},broker,CNY,income,1,,statement-124,,,,\n")
+    manifest["cash_journal_sha256"] = sha256(cash.read_bytes()).hexdigest()
+    dump(closing, "settlement.json", manifest)
+    mismatch = run(sold_case, settlement_history=closing / "settlement.json")["settlement"]
+    assert mismatch["unresolved"] == {"sale": "CASH_POSTING_DOES_NOT_MATCH_SALE"}
     other = record_decision(opening / "review.json", note() | {"action": "SELL"}, archive,
                             now=datetime.fromisoformat(OPEN))
     duplicate = run((other, opening, closing, sale, spec), decision_archive=archive)
