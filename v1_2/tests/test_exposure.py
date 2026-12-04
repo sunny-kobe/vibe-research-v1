@@ -85,9 +85,15 @@ def test_reviewed_cn_reports_give_a_lower_bound_without_rescaling():
     pair = next(row for row in report["overlap"] if row["funds"] == ["159915", "515880"])
     assert pair["known_overlap"] == Decimal(".2459")
     assert pair["status"] == "DISCLOSED_MINIMUM"
-    unknown = disclosure_report({"159915": ".5", "563360": ".5"}, DAY)
-    assert unknown["funds"]["563360"]["status"] == "DISCLOSURE_MISSING"
-    assert unknown["overlap"][0]["known_overlap"] is None
+    core = disclosure_report({"159915": ".4", "563360": ".4", "520500": ".2"}, DAY)
+    assert core["funds"]["563360"]["identified_weight"] == Decimal(".2023")
+    assert core["identified_equity_weight"] == Decimal(".4347")
+    pair = next(row for row in core["overlap"] if row["funds"] == ["159915", "563360"])
+    assert pair["known_overlap"] == Decimal(".0783")
+    assert pair["common_issuers"] == 3
+    earlier = disclosure_report({"159915": ".5", "563360": ".5"}, date(2026, 10, 26))
+    assert earlier["funds"]["563360"]["status"] == "NOT_YET_PUBLISHED"
+    assert earlier["overlap"][0]["known_overlap"] is None
 
 
 def test_checkpoint_to_company_exposure_uses_confirmed_marked_values(tmp_path):
