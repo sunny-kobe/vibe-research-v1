@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .opportunities import RESEARCH_FIELDS, read_pool
 from .portfolio import position_code
+from .research_snapshot import capture_snapshot, write_snapshot
 from .state import encode
 
 
@@ -80,24 +81,43 @@ def execute_plan(plan, token_file, port, *, submit=False):
         raise ValueError(f"RESEARCH_SUBMIT_HTTP_{code}")
 
 
+def archive_plan(plan, token_file, port, archive):
+    run_id = plan["run_id"]
+    snapshot = capture_snapshot(run_id, token_file, port)
+    request = plan["request"]
+    symbol = request["symbol"] + ".HK" if request["market"] == "HK" else request["symbol"]
+    metadata = snapshot["metadata"]
+    if metadata["run_id"] != run_id or metadata["symbol"] != symbol:
+        raise ValueError("OPPORTUNITY_RESEARCH_SNAPSHOT_MISMATCH")
+    stored = write_snapshot(snapshot, archive)
+    return {"action": "ARCHIVED", "research_sha256": stored.stem,
+            "opportunity_sha256": plan["opportunity_sha256"], **metadata}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("preview", "submit", "status"))
+    parser.add_argument("action", choices=("preview", "submit", "status", "archive"))
     parser.add_argument("pool", type=Path)
     parser.add_argument("symbol")
     parser.add_argument("--revision", type=int, default=1)
     parser.add_argument("--with-agent", action="store_true")
     parser.add_argument("--token-file", type=Path)
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--archive", type=Path)
     args = parser.parse_args()
     if args.action != "preview" and args.token_file is None:
-        parser.error("submit and status require --token-file")
+        parser.error("submit, status and archive require --token-file")
+    if args.action == "archive" and args.archive is None:
+        parser.error("archive requires --archive")
     try:
         plan = plan_research(args.pool, args.symbol, datetime.now(timezone.utc),
                              revision=args.revision, with_agent=args.with_agent)
-        result = plan if args.action == "preview" else execute_plan(
-            plan, args.token_file, args.port, submit=args.action == "submit",
-        )
+        if args.action == "preview":
+            result = plan
+        elif args.action == "archive":
+            result = archive_plan(plan, args.token_file, args.port, args.archive)
+        else:
+            result = execute_plan(plan, args.token_file, args.port, submit=args.action == "submit")
         print(encode(result))
     except (OSError, HTTPException, TypeError, KeyError, ValueError) as exc:
         detail = str(exc)

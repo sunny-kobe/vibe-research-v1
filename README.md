@@ -126,6 +126,15 @@ VIBE_DASHBOARD_OPPORTUNITIES=.local/opportunities.json ./scripts/vibe dashboard
 
 相同研究内容、模式和版本使用同一个运行编号。已接受后重复提交只回读状态。需要主动重跑时，将相同的 `--revision` 新值用于预览、提交和查询。默认是无模型取证模式，上游终态可能为失败并保留已取得的证据。需要完整研究时，提交和查询均加 `--with-agent`，由已配置的本机上游来源负责生成报告。上游原生研究接收标的和运行设置，机会条目的假设、反证和任务说明留在本地观察池。
 
+报告通过上游最终校验后，可以用同一条目和运行参数归档。
+
+```sh
+./scripts/vibe v1_2.opportunity_research archive .local/opportunities.json 159915 \
+  --with-agent --token-file /path/to/upstream/api.token --archive .local/research
+```
+
+归档核对运行编号与标的，读取通过校验的报告和证据。将返回的 `research_sha256` 填入原观察项，可在下次打开首页时核对归档覆盖。
+
 ### 回测的交易日参考价
 
 有 Shadow 监控原始行情的交易日，可从私有 SQLite 导出已接受的腾讯报价观察，再用相同日期的未复权日线复核。示例命令使用已有的收盘日证据。

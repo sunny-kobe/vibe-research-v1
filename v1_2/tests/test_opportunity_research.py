@@ -64,3 +64,36 @@ def test_cli_uses_upstream_research_queue_without_duplicate_runs(tmp_path, upstr
     assert final["report_file_present"] is False
     assert invoke("submit") == final
     assert len(list((token.parent / "runs").iterdir())) == 1
+
+
+def test_cli_archives_only_the_matching_validated_run(tmp_path, upstream_api):
+    port, token = upstream_api
+    pool = tmp_path / "pool.json"
+    write_pool(pool)
+    plan = plan_research(pool, "159915", datetime.now(timezone.utc), with_agent=True)
+    run_id = plan["run_id"]
+    folder = token.parent / "runs" / run_id
+    folder.mkdir(parents=True)
+    finish = "2026-12-01T03:00:00Z"
+    manifest = {"run_id": run_id, "symbol": "512480", "market": "CN", "status": "complete",
+                "finished_at": finish, "exit_code": 0, "gate": {"ok": True}, "test_scenario": False,
+                "final_errors": []}
+    (folder / "report.md").write_text("synthetic validated report\n")
+    (folder / "evidence.json").write_text(json.dumps([{"field": "fund_nav", "fetched_at": finish, "value": 1}]))
+    archive = tmp_path / "archive"
+    command = [sys.executable, "-m", "v1_2.opportunity_research", "archive", str(pool), "159915",
+               "--with-agent", "--token-file", str(token), "--port", str(port), "--archive", str(archive)]
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+    wrong_symbol = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    assert wrong_symbol.returncode == 1
+    assert "OPPORTUNITY_RESEARCH_SNAPSHOT_MISMATCH" in wrong_symbol.stderr
+    assert not archive.exists()
+
+    manifest["symbol"] = "159915"
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+    result = subprocess.run(command, capture_output=True, text=True, timeout=10, check=True)
+    summary = json.loads(result.stdout)
+    assert summary["action"] == "ARCHIVED" and summary["evidence_count"] == 1
+    assert summary["opportunity_sha256"] == plan["opportunity_sha256"]
+    assert (archive / (summary["research_sha256"] + ".json")).is_file()
+    assert "synthetic validated report" not in result.stdout
