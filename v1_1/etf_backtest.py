@@ -299,10 +299,12 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
     if model == "ma200" and pd.isna(trend.loc[rows.index[0]]):
         return {"model": model, "status": "NOT_VERIFIED", "reason": "MA200_WARMUP_MISSING"}
     distributions = tuple(distributions)
-    if distributions and (market != "CN" or instrument_type != "etf"):
-        raise ValueError("CASH_DISTRIBUTIONS_REQUIRE_CN_ETF")
-    distributions_ledger = DistributionLedger(distributions, set(rows.index.date))
+    if distributions and (market not in {"CN", "US"} or instrument_type != "etf"):
+        raise ValueError("CASH_DISTRIBUTIONS_REQUIRE_CN_OR_US_ETF")
+    currency = "USD" if market == "US" else "CNY"
+    distributions_ledger = DistributionLedger(distributions, set(rows.index.date), currency)
     cash = shares = fees = cash_yield = units = 0.0
+    distribution_reserve = 0.0
     equity, trades, blocked = [], [], []
     exposure_observations = []
     pending = 0.0
@@ -315,10 +317,12 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
         if not all(math.isfinite(price) and price > 0 for price in (opened, closed)):
             raise ValueError("invalid OHLC price")
         if last_day is not None:
-            interest = cash * ((1 + cash_rate) ** ((day - last_day).days / 365) - 1)
+            interest_rate = (1 + cash_rate) ** ((day - last_day).days / 365) - 1
+            interest = cash * interest_rate
             cash += interest
             cash_yield += interest
-        distributions_ledger.open(day)
+            distribution_reserve *= 1 + interest_rate
+        distributions_ledger.open(day, shares)
         contribution = contributions.get(day, 0.0)
         if contribution:
             before_contribution = cash + shares * opened + distributions_ledger.receivable
@@ -335,7 +339,7 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
             desired = trend.loc[stamp]
             if not pd.isna(desired):
                 holding_target = bool(desired)
-            pending = cash if holding_target else 0
+            pending = cash - distribution_reserve if holding_target else 0
         side = "SELL" if model == "ma200" and holding_target is False and shares else "BUY"
         execution_price = opened
         if slippage_ticks:
@@ -344,7 +348,7 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
         if side == "SELL":
             quantity = shares
         else:
-            quantity = rules.quantity(min(pending, cash), execution_price)
+            quantity = rules.quantity(min(pending, cash - distribution_reserve), execution_price)
         if quantity > 1e-10:
             reason = None
             if not math.isfinite(execution_price) or execution_price <= 0:
@@ -372,12 +376,12 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
                 fee = rules.fee(notional, side)
                 if side == "BUY":
                     debit = notional + fee
-                    if debit > cash + 1e-8:
+                    if debit > cash - distribution_reserve + 1e-8:
                         raise ArithmeticError("trade exceeds unlevered cash")
-                    cash = max(0.0, cash - debit)
+                    cash = max(distribution_reserve, cash - debit)
                     pending = max(0.0, pending - debit)
                     shares += quantity
-                elif notional - fee + cash >= 0:
+                elif notional - fee + cash - distribution_reserve >= 0:
                     cash += notional - fee
                     shares = 0.0
                 else:
@@ -388,7 +392,9 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
                     fees += fee
                     trades.append({"date": day.isoformat(), "side": side, "quantity": quantity,
                                    "price": execution_price, "fee": fee, "cash_after": cash})
-        cash += distributions_ledger.close(day, shares)
+        distribution_payment = distributions_ledger.close(day, shares)
+        cash += distribution_payment
+        distribution_reserve += distribution_payment
         gross_exposure = shares * closed
         value = cash + gross_exposure + distributions_ledger.receivable
         capital_exposure = gross_exposure / value if value > 0 else None
@@ -400,7 +406,8 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
         equity.append({"date": day.isoformat(), "cash": cash, "shares": shares, "close": closed,
                        "value": value, "unit_nav": nav, "contribution": contribution,
                        "gross_exposure": gross_exposure, "capital_exposure": capital_exposure,
-                       "dividend_receivable": distributions_ledger.receivable})
+                       "dividend_receivable": distributions_ledger.receivable,
+                       "distribution_cash_reserve": distribution_reserve})
         last_day = day
     final_value = equity[-1]["value"]
     flows = schedule + [(last_day, final_value)]
@@ -414,7 +421,9 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
             "average_capital_exposure": (sum(exposure_observations) / len(exposure_observations)
                                          if exposure_observations else None),
             "trades": trades, "equity": equity, "blocked": blocked,
-            "status": "PARTIAL" if blocked else "PASS", "distribution_cash_cny": distributions_ledger.paid,
+            "status": "PARTIAL" if blocked else "PASS", "distribution_cash": distributions_ledger.paid,
+            "distribution_currency": currency,
+            "distribution_cash_cny": distributions_ledger.paid if currency == "CNY" else None,
             "distribution_payments": distributions_ledger.payments}
 
 
@@ -583,7 +592,7 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
         return base | {"status": "FAIL", "reason": loader.failures.get(code) or "回测区间无日线"}
     distributions, distribution_source = [], None
     declared_actions = os.getenv("VIBE_CASH_DISTRIBUTIONS")
-    if market == "CN" and declared_actions:
+    if declared_actions:
         directory = Path(declared_actions)
         if not directory.is_dir():
             raise ValueError("CASH_DISTRIBUTION_ARCHIVE_UNAVAILABLE")
@@ -592,9 +601,11 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
             if not path.is_file() or path.is_symlink():
                 raise ValueError("CASH_DISTRIBUTION_ARCHIVE_PATH_INVALID")
             raw_actions = path.read_bytes()
-            distributions = parse_distributions(raw_actions, symbol)
+            currency = "USD" if market == "US" else "CNY"
+            distributions = parse_distributions(raw_actions, symbol, currency)
             distribution_source = {"path": str(path), "sha256": hashlib.sha256(raw_actions).hexdigest(),
-                                   "declared_events": len(distributions)}
+                                   "declared_events": len(distributions), "currency": currency,
+                                   "scope": "DECLARED_EVENTS_ONLY"}
     model = STRATEGY_MODELS[strategy_key]
     ledger = simulate_cash_flow_model(df, model, cash, market=market, symbol=symbol, start=start,
                                       distributions=distributions)
@@ -620,14 +631,14 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
         "status": status, "reason": ledger.get("reason") or ("未核验历史实际参考价，无法撮合" if metrics is None else None),
         "metrics": metrics, "ledger": ledger, "provenance": asdict(loader.provenance[code]), "metadata": metadata,
         "cost_sensitivity": cost_sensitivity,
-        "run_card": {"engine_version": "V1.2-ledger-2", "code_commit": _git_commit(), "data_hash": metadata["data_hash"],
+        "run_card": {"engine_version": "V1.2-ledger-3", "code_commit": _git_commit(), "data_hash": metadata["data_hash"],
                      "evaluation_data_hash": _hash_frame(df),
                      "first_simulated_bar": ledger.get("equity", [{}])[0].get("date"),
                      "last_simulated_bar": ledger.get("equity", [{}])[-1].get("date"),
                      "start": start, "end": end, "amount": cash, "model": model,
                      "costs": asdict(trading_rules(market, "etf", symbol)),
                      "cash_distributions": distribution_source},
-        "limitations": ["现金分红仅计入已提供的 CNY ETF 公告，拆合股、税费及分红再投资未覆盖", "佣金为示例费率",
+        "limitations": ["现金分红仅计入所附分派档案，拆合股、税费及分红再投资待核验", "佣金为示例费率",
                         "无队列和成交量冲击模型", "每月定投金额按每月计，其余模型为总资金"],
     }
     (out / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2, default=str) + "\n",
@@ -669,9 +680,12 @@ def run_ma200_holdout(symbol, start, holdout_start, end, cash, out_root, *, load
         comparable = all(run.get("metrics") and not run["ledger"]["blocked"] for run in runs.values())
         if comparable:
             comparable = ma["ledger"]["cash_flows"][:-1] == passive["ledger"]["cash_flows"][:-1]
+            comparable = comparable and ma["run_card"]["cash_distributions"] == passive["run_card"]["cash_distributions"]
+        with_distributions = comparable and ma["run_card"]["cash_distributions"] is not None
         windows[name] = {
             "start": str(left), "end": str(right),
-            "state": "COMPARABLE_PRICE_MODEL" if comparable else "NOT_VERIFIED",
+            "state": ("NOT_VERIFIED" if not comparable else
+                      "COMPARABLE_WITH_DECLARED_DISTRIBUTIONS" if with_distributions else "COMPARABLE_PRICE_MODEL"),
             "ma200_minus_buy_hold_value": ma["metrics"]["final_value"] - passive["metrics"]["final_value"]
             if comparable else None,
             "strategies": {key: {field: run.get(field) for field in
@@ -681,7 +695,8 @@ def run_ma200_holdout(symbol, start, holdout_start, end, cash, out_root, *, load
     return {"symbol": symbol, "model": "FIXED_MA200", "capital_per_window": cash,
             "windows": windows, "limitations": [
                 "每个窗口重新注资。MA200 使用窗口开始前的 200 日历史预热，策略参数固定。",
-                "等额资金价格模型对照。资本暴露分别报告，基金总回报和风险等量比较仍待验证。",
+                "各策略投入相同资金，资本暴露分别报告。个别市场信号仍使用价格序列，分派覆盖以档案为准。",
+                "基金总回报和等风险比较仍待验证。",
                 "后段为事后指定的时间分段。前瞻样本外、滚动验证和完整公司行动仍待完成。",
             ]}
 

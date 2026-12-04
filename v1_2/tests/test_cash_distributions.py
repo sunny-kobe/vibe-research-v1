@@ -70,7 +70,12 @@ def test_primary_disclosure_example_preserves_security_and_dates():
         parse_distributions(path.read_bytes(), "159915")
 
 
-def test_configured_distribution_archive_is_bound_to_report(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("symbol", "code", "market", "currency", "capital", "paid"), [
+    ("159915", "159915.SZ", "a_share", "CNY", 2005, 40),
+    ("QQQM", "QQQM", "us_equity", "USD", 2000, 40),
+])
+def test_configured_distribution_archive_is_bound_to_report(tmp_path, monkeypatch,
+                                                             symbol, code, market, currency, capital, paid):
     from hashlib import sha256
     import json
 
@@ -78,19 +83,57 @@ def test_configured_distribution_archive_is_bound_to_report(tmp_path, monkeypatc
 
     archive = tmp_path / "actions"
     archive.mkdir()
-    raw = json.dumps({"version": 1, "symbol": "159915", "currency": "CNY", "events": [
-        {"record_date": "2026-04-15", "ex_date": "2026-04-16", "pay_date": "2026-04-21",
-         "cash_per_share": 0.2, "published_date": "2026-04-13", "source": "https://example.org/synthetic"}
+    raw = json.dumps({"version": 1, "symbol": symbol, "currency": currency, "events": [
+        {"record_date": "2026-04-15" if currency == "CNY" else "2026-04-16",
+         "ex_date": "2026-04-16", "pay_date": "2026-04-21", "cash_per_share": 0.2,
+         "published_date": "2026-04-13" if currency == "CNY" else None,
+         "source": "https://example.org/synthetic"}
     ]}).encode()
-    (archive / "159915.json").write_bytes(raw)
+    (archive / f"{symbol}.json").write_bytes(raw)
     monkeypatch.setenv("VIBE_CASH_DISTRIBUTIONS", str(archive))
     loader = MemoryLoader(tmp_path)
-    code = "159915.SZ"
     loader._cache[code] = prices()
-    loader.provenance[code] = SymbolProvenance(code=code, market="a_share", endpoint="synthetic")
+    loader.provenance[code] = SymbolProvenance(code=code, market=market, endpoint="synthetic")
     loader.metadata[code] = {"data_hash": "synthetic-daily-input"}
-    report = run_backtest("159915", "buy_hold", start="2026-04-15", end="2026-04-21",
-                          cash=2005, out_root=tmp_path / "out", loader=loader)
+    report = run_backtest(symbol, "buy_hold", start="2026-04-15", end="2026-04-21",
+                          cash=capital, out_root=tmp_path / "out", loader=loader)
     assert report["run_card"]["cash_distributions"]["sha256"] == sha256(raw).hexdigest()
-    assert report["ledger"]["distribution_cash_cny"] == 40
+    assert report["ledger"]["distribution_cash"] == paid
+    assert report["ledger"]["distribution_currency"] == currency
+    assert report["ledger"]["distribution_payments"][0]["amount"] == paid
+    assert report["ledger"]["distribution_payments"][0]["currency"] == currency
     assert report["status"] == "PARTIAL"
+
+
+@pytest.mark.parametrize("record_day", ["2026-04-16", "2026-04-17"])
+def test_us_ex_date_sale_keeps_dividend_and_ex_date_purchase_excludes_it(record_day):
+    from v1_2.cash_distributions import parse_distributions
+    import json
+
+    dates = pd.bdate_range(end="2026-04-15", periods=201).append(
+        pd.to_datetime(["2026-04-16", "2026-04-17", "2026-04-20", "2026-04-21"]))
+    frame = pd.DataFrame({"open": [10] * 201 + [9.8] * 4,
+                          "close": [10] * 199 + [11, 9.9] + [9.8] * 4}, index=dates)
+    events = parse_distributions(json.dumps({"version": 1, "symbol": "QQQM", "currency": "USD", "events": [
+        {"record_date": record_day, "ex_date": "2026-04-16", "pay_date": "2026-04-21", "cash_per_share": .2,
+         "source": "https://example.org/synthetic"},
+    ]}), "QQQM", "USD")
+    sold = simulate_cash_flow_model(frame, "ma200", 1000, start="2026-04-15", distributions=events)
+    assert [trade["date"] for trade in sold["trades"]] == ["2026-04-15", "2026-04-16"]
+    assert sold["equity"][1]["dividend_receivable"] == 20
+    assert sold["distribution_cash"] == 20
+    assert sold["final_value"] == pytest.approx(1000)
+    bought = simulate_cash_flow_model(frame, "buy_hold", 1000, start="2026-04-16", distributions=events)
+    assert bought["distribution_cash"] == 0
+
+
+def test_ma200_keeps_cash_dividends_out_of_automatic_reinvestment():
+    days = pd.bdate_range(end="2026-04-15", periods=201).append(
+        pd.to_datetime(["2026-04-16", "2026-04-17", "2026-04-20", "2026-04-21"]))
+    prices = [9] * 199 + [10] * 2 + [9.8] * 4
+    frame = pd.DataFrame({"open": prices, "close": prices}, index=days)
+    distribution = CashDistribution(date(2026, 4, 16), date(2026, 4, 16), date(2026, 4, 17),
+                                    .2, None, "https://example.org/synthetic", "USD")
+    ledger = simulate_cash_flow_model(frame, "ma200", 1000, start="2026-04-15", distributions=[distribution])
+    assert [trade["side"] for trade in ledger["trades"]] == ["BUY"]
+    assert ledger["equity"][-1]["cash"] == pytest.approx(20)
