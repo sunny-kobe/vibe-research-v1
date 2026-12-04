@@ -116,6 +116,16 @@ VIBE_DASHBOARD_OPPORTUNITIES=.local/opportunities.json ./scripts/vibe dashboard
 
 已有归档研究可在本地记录中填写 `research_sha256`，值为归档文件名中的 64 位指纹。验证观察池时可用 `--research-archive .local/research`。在首页查看时，启动命令同时设置 `VIBE_DASHBOARD_RESEARCH_ARCHIVE=.local/research`。详情显示研究完成状态、证据数量、归档时间和指纹。研究正文沿用 `research_snapshot inspect` 核验后的本地归档。
 
+对标为 `RESEARCH` 且资料齐全的条目，可预览和提交上游研究任务。
+
+```sh
+./scripts/vibe v1_2.opportunity_research preview .local/opportunities.json 159915
+./scripts/vibe v1_2.opportunity_research submit .local/opportunities.json 159915 --token-file /path/to/upstream/api.token
+./scripts/vibe v1_2.opportunity_research status .local/opportunities.json 159915 --token-file /path/to/upstream/api.token
+```
+
+相同研究内容、模式和版本使用同一个运行编号。已接受后重复提交只回读状态。需要主动重跑时，将相同的 `--revision` 新值用于预览、提交和查询。默认是无模型取证模式，上游终态可能为失败并保留已取得的证据。需要完整研究时，提交和查询均加 `--with-agent`，由已配置的本机上游来源负责生成报告。上游原生研究接收标的和运行设置，机会条目的假设、反证和任务说明留在本地观察池。
+
 ### 回测的交易日参考价
 
 有 Shadow 监控原始行情的交易日，可从私有 SQLite 导出已接受的腾讯报价观察，再用相同日期的未复权日线复核。示例命令使用已有的收盘日证据。

@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import re
+from shutil import copytree
 import subprocess
 from time import monotonic, sleep
 
@@ -9,7 +10,7 @@ import pytest
 
 
 @pytest.fixture
-def upstream_api(tmp_path):
+def upstream_api(tmp_path, request):
     if not os.getenv("VIBE_TEST_UPSTREAM_HOME"):
         if os.getenv("CI", "").lower() == "true":
             pytest.fail("CI requires VIBE_TEST_UPSTREAM_HOME for upstream integration tests")
@@ -18,7 +19,24 @@ def upstream_api(tmp_path):
     data_root = tmp_path / "upstream"
     env = os.environ.copy()
     env.pop("VRA_API_TOKEN", None)
+    env.pop("VRA_REPO_ROOT", None)
     env.update(VRA_DATA_ROOT=str(data_root), VRA_SCHEDULER="off")
+    if getattr(request, "param", None) == "stub_research_worker":
+        worker_root = tmp_path / "worker-root"
+        script = worker_root / "orchestrator" / "src" / "run.ts"
+        script.parent.mkdir(parents=True)
+        copytree(upstream / "datasources", worker_root / "datasources")
+        script.write_text("""
+import fs from 'node:fs';
+import path from 'node:path';
+const args = process.argv.slice(2);
+const id = args[args.indexOf('--run-id') + 1];
+if (!args.includes('--no-agent')) process.exit(1);
+fs.writeFileSync(path.join(process.env.VRA_DATA_ROOT, 'runs', id, 'manifest.json'),
+  JSON.stringify({run_id:id, status:'incomplete', exit_code:2, finished_at:new Date().toISOString(),
+    final_errors:[], gate:{ok:true}, evidence_count:3, test_scenario:true}));
+""", encoding="utf-8")
+        env["VRA_REPO_ROOT"] = str(worker_root)
     log = tmp_path / "upstream.log"
     with log.open("w") as stream:
         server = subprocess.Popen(["node", "orchestrator/src/api.ts", "--port", "0"],
