@@ -17,15 +17,16 @@ CLOSE = "2026-12-01T10:00:00+08:00"
 NOW = datetime.fromisoformat(CLOSE)
 
 
-def ledger_view(root, cash, positions, trades, mark, *, action_day=CLOSE):
+def ledger_view(root, cash, positions, trades, mark, *, action_day=CLOSE, sellable=None):
     ref = {"as_of": action_day, "source_ref": "synthetic-statement"}
     day = action_day[:10]
     view_hash = dump(root, "view.json", {"today": day, "method": "average", "issues": [],
                                          "legacy": [], "trades": trades,
                                          "holdings": [{"symbol": k, "shares": v} for k, v in positions.items()]})
+    sale_scope = {"sellable_positions": {"159915": sellable}} if sellable is not None else {}
     account_hash = dump(root, "snapshot.json", {
         "version": 1, "accounts": {"broker": {**ref, "cash": {"CNY": {"total": cash, "available": cash}},
-                                             "positions": positions, "long_only": True},
+                                             "positions": positions, "long_only": True, **sale_scope},
                                    "bank": {**ref, "cash": {"CNY": {"total": 15100, "available": 15100}},
                                             "positions": {}, "long_only": True}},
         "marks": {"159915": {**ref, "currency": "CNY", "price": mark}}, "fx_cny_per_unit": {},
@@ -33,6 +34,7 @@ def ledger_view(root, cash, positions, trades, mark, *, action_day=CLOSE):
     dump(root, "ledger.json", {"confirmed": True, "confirmed_at": action_day, "currency": "CNY",
                                "global_book_complete": True, "leverage": False,
                                "account_scope": {"broker": "broker", "bank": "bank"}, "positions": positions,
+                               "funding_account": "broker", "pending_cny": 0,
                                "account_snapshot_sha256": account_hash, "upstream_holdings_sha256": view_hash})
     dump(root, "point.json", {"at": action_day, "ledger": "ledger.json", "holdings_view": "view.json",
                               "accounts_snapshot": "snapshot.json"})
@@ -305,3 +307,56 @@ def test_linked_exit_requires_complete_history_and_sale_fees(case):
     dividend = dict(fill, id="distribution", date=CLOSE[:10], type="dividend", amount="50")
     ledger_view(closing, "22424", {"159915": 500}, [fill, sale, dividend], "5.5")
     assert run(case)["attribution"]["reason"] == "UNLINKED_TRADE_OR_CORPORATE_ACTION"
+
+
+def test_linked_sale_reconciles_execution_against_reduce_decision(case):
+    from subprocess import run as run_cli
+    from sys import executable
+
+    from v1_2.tests.test_valuation_archive import note
+
+    _, opening, closing, fill, spec = case
+    held = dict(fill, date=OPEN[:10], type="opening", shares=300, fee=None)
+    sale = dict(fill, id="sale", type="sell", shares=100, price="5.05", fee="7", date=FILL[:10])
+    ledger_view(opening, "24900", {"159915": 300}, [held], "5", action_day=OPEN, sellable=200)
+    proposal = {"side": "SELL", "symbol": "159915", "track": "strategic",
+                "units": 200, "fill_price_cny": "5.10", "fee_cny": "5"}
+    review = build_review(opening / "point.json", opening / "policy.json", proposal,
+                          now=datetime.fromisoformat(OPEN))
+    dump(opening, "review.json", review)
+    archive = opening.parent / "sales"
+    decision = record_decision(opening / "review.json", note() | {"action": "REDUCE"}, archive,
+                               now=datetime.fromisoformat(OPEN))
+    ledger_view(closing, "25398", {"159915": 200}, [held, sale], "5.5")
+    spec["fills"][0].update(trade_id="sale", source_ref="synthetic-sale")
+    sold_case = decision, opening, closing, sale, spec
+    result = run(sold_case)
+    assert result["side"] == "SELL"
+    assert result["execution"]["status"] == "PARTIAL"
+    assert result["execution"]["review_flags"] == ["FILL_BELOW_MODELED_PRICE"]
+    assert result["execution"]["slippage_to_assumed_price_cny"] == Decimal(5)
+    assert result["execution"]["actual_net_proceeds_cny"] == Decimal(498)
+    assert result["attribution"] == {
+        "status": "SALE_EXECUTION_RECONCILED", "scope": "LINKED_SALE_EXECUTION_CNY",
+        "starting_units": 300, "sold_units": 100, "remaining_units": 200,
+        "gross_proceeds_cny": Decimal(505), "fees_cny": Decimal(7), "net_proceeds_cny": Decimal(498),
+        "net_proceeds_vs_decision_mark_cny": Decimal(-2), "cost_basis_status": "UNKNOWN",
+    }
+
+    dump(closing, "execution.json", spec)
+    cli = run_cli([executable, "-m", "v1_2.retrospective", str(decision), str(closing / "execution.json"),
+                   "--opening", str(opening / "point.json"), "--closing", str(closing / "point.json")],
+                  check=True, capture_output=True, text=True, timeout=10)
+    assert json.loads(cli.stdout) == json.loads(json.dumps(result, default=str))
+    outcome = dump(closing, "outcome.json", result)
+    revised = record_decision(opening / "review.json", note() | {"action": "HOLD"}, archive,
+                              previous=decision, retrospective=closing / "outcome.json", now=NOW)
+    assert json.loads(revised.read_bytes())["retrospective"]["sha256"] == outcome
+    other = record_decision(opening / "review.json", note() | {"action": "SELL"}, archive,
+                            now=datetime.fromisoformat(OPEN))
+    duplicate = run((other, opening, closing, sale, spec), decision_archive=archive)
+    assert duplicate["execution"]["duplicate_trade_ids"] == ["sale"]
+
+    ledger_view(closing, "25492", {"159915": 180},
+                [held, sale, sale | {"id": "unlinked", "shares": 20, "price": 5, "fee": 6}], "5.5")
+    assert run(sold_case)["attribution"]["reason"] == "SALE_POSITION_RECONCILIATION_REQUIRED"

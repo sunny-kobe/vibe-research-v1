@@ -198,9 +198,11 @@ def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAU
     archived, decision_hash = read_verified_revision(decision_path)
     symbol = position_code(archived["symbol"])
     review = archived["review"]
+    side = review.get("side", "BUY")
     if (not symbol.isdecimal() or review["symbol"] != symbol or review["execution"] != "HYPOTHETICAL"
-            or review.get("side", "BUY") != "BUY"):
-        raise ValueError("CNY_BUY_REVIEW_REQUIRED")
+            or side not in {"BUY", "SELL"}):
+        raise ValueError("CNY_TRADE_REVIEW_REQUIRED")
+    selling = side == "SELL"
     cfg = load_config(config_path)
     config_digest = sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
     window = timedelta(seconds=cfg["engineering_assumptions"]["ledger_max_age_seconds"])
@@ -222,10 +224,10 @@ def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAU
     scope_trades = {ident: row for ident, row in closing_trades.items() if ident not in opening_trades
                     and row["account"] == account and row["symbol"] == symbol}
     new_rows = {ident: row for ident, row in scope_trades.items() if row["date"] >= after_day}
-    candidates = {ident: row for ident, row in new_rows.items() if row["type"] == "buy"}
-    fills = link_fills(spec, candidates, after, end_at)
+    candidates = {ident: row for ident, row in new_rows.items() if row["type"] == side.lower()}
+    fills = link_fills(spec, candidates, after, end_at, sell=selling)
     exit_spec = spec.get("exits", [])
-    if not isinstance(exit_spec, list) or (exit_spec and not fills):
+    if not isinstance(exit_spec, list) or (exit_spec and (selling or not fills)):
         raise ValueError("EXIT_LINKS_REQUIRE_CONFIRMED_BUYS")
     sales = {ident: row for ident, row in new_rows.items() if row["type"] == "sell"}
     exits = link_fills(spec | {"fills": exit_spec}, sales, after, end_at, sell=True) if exit_spec else []
@@ -234,9 +236,12 @@ def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAU
            "action": archived["decision"]["action"], "close_at": end_at.isoformat(),
            "evidence": {"opening": start_evidence, "closing": end_evidence,
                         "statement_refs": spec.get("source_refs", []), "execution_evidence_sha256": input_digest(spec)},
-           "execution": {"status": "PENDING_VERIFICATION", "unlinked_buy_count": len(candidates) - len(fills)},
+           "execution": {"status": "PENDING_VERIFICATION",
+                         "unlinked_sale_count" if selling else "unlinked_buy_count": len(candidates) - len(fills)},
            "attribution": {"status": "UNKNOWN", "reason": "NO_RECONCILED_FILLS"},
            "benchmark": {"status": "UNKNOWN", "reason": "NO_COMPARABLE_POSITION_OUTCOME"}}
+    if selling:
+        out["side"] = side
     if not fills:
         if spec["status"] == "CONFIRMED_NO_FILL" and not candidates:
             out["execution"]["status"] = "CONFIRMED_NO_FILL"
@@ -263,6 +268,11 @@ def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAU
     mark_at_decision = old["proposed_mark_cny"]
     if units <= 0 or plan_units <= 0 or planned_fill <= 0 or mark_at_decision != amount(proposal["marked_price_cny"]):
         raise ValueError("ARCHIVED_PROPOSAL_DOES_NOT_RECONCILE")
+    if selling:
+        reconcile_sale_execution(out, review, fills, scope_trades, old, ending, account, symbol,
+                                 units, gross, fees, plan_units, planned_fill, mark_at_decision)
+        return out
+
     flags = []
     if archived["decision"]["action"] != "BUY":
         flags.append("FILLED_WITHOUT_BUY_DECISION")
@@ -321,6 +331,50 @@ def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAU
     if benchmark is not None:
         out["evidence"]["benchmark_input_sha256"] = input_digest(benchmark)
     return out
+
+
+def reconcile_sale_execution(report, review, fills, trades, opening, ending, account, symbol,
+                             units, gross, fees, plan_units, planned_price, decision_mark):
+    key = account, symbol
+    held = opening["positions_by_account"].get(key, 0)
+    remaining = ending["positions_by_account"].get(key, 0)
+    sellable = opening["sellable_units_by_account"].get(key)
+    sale = review["sale"]
+    archived_sellable = amount(sale["sellable_units"]) if sale["sellable_units"] is not None else None
+    if sale["account"] != account or amount(sale["held_units"]) != held or archived_sellable != sellable:
+        raise ValueError("ARCHIVED_SALE_POSITION_DOES_NOT_RECONCILE")
+
+    flags = []
+    if report["action"] not in {"REDUCE", "SELL"}:
+        flags.append("FILLED_WITHOUT_SALE_DECISION")
+    if review["status"] != "REVIEW_READY":
+        flags.append("FILLED_WITH_REVIEW_LIMITATION")
+    if units > plan_units:
+        flags.append("OVER_PLANNED_QUANTITY")
+    if sellable is not None and units > sellable:
+        flags.append("OVER_DECISION_TIME_SELLABLE_QUANTITY")
+    if any(fill["price_cny"] < planned_price for fill in fills):
+        flags.append("FILL_BELOW_MODELED_PRICE")
+
+    execution = report["execution"]
+    execution.update(
+        status="PARTIAL" if units < plan_units else "COMPLETE" if units == plan_units else "OVER_PLANNED",
+        fills=fills, units=units, proposed_units=plan_units, actual_net_proceeds_cny=gross - fees if fees is not None else None,
+        average_fill_cny=gross / units, slippage_to_assumed_price_cny=planned_price * units - gross,
+        review_flags=flags,
+    )
+    if fees is None:
+        report["attribution"]["reason"] = "EXIT_FEE_EVIDENCE_REQUIRED"
+    elif {row["trade_id"] for row in fills} != trades.keys() or held - units != remaining:
+        report["attribution"]["reason"] = "SALE_POSITION_RECONCILIATION_REQUIRED"
+    else:
+        report["attribution"] = {
+            "status": "SALE_EXECUTION_RECONCILED", "scope": "LINKED_SALE_EXECUTION_CNY",
+            "starting_units": held, "sold_units": units, "remaining_units": remaining,
+            "gross_proceeds_cny": gross, "fees_cny": fees, "net_proceeds_cny": gross - fees,
+            "net_proceeds_vs_decision_mark_cny": gross - fees - decision_mark * units,
+            "cost_basis_status": "UNKNOWN",
+        }
 
 
 def read_json(path):
