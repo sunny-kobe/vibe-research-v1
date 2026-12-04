@@ -252,7 +252,7 @@ python -m v1_2.maintenance prune work/v1_2/monitor.sqlite3 \
 
 ### 公告监控
 
-`./scripts/vibe monitor run --announcement-symbol 601899` 让 Worker 每小时读取一家沪市公司的近期公告。也可用 `VIBE_ANNOUNCEMENT_SYMBOL` 配置代码。首次成功读取建立基线，后续按原记录 ID 去重，并依据来源分类识别财报及关注公告。原始响应留在 SQLite 同目录的 `announcement-sources`。Dashboard 展示最近五项及查验状态。Shadow 中仅留本地记录。正式提醒依照现有启用流程。
+使用 `./scripts/vibe monitor run --announcement-symbol 601899 --announcement-symbol 300750` 查询多只沪深股票。也可通过 `VIBE_ANNOUNCEMENT_SYMBOL=601899,300750` 设置。Worker 每轮最多查询一个到期标的，各标的独立保存每小时查验结果。首次成功读取建立基线，后续按原记录 ID 去重。沪市数据使用来源分类，深市分类依据标题规则。原始响应按证券代码保存在 SQLite 同目录的 `announcement-sources`。Dashboard 显示各标的最近五项及查验状态。Shadow 中保留本地记录，正式提醒依照现有启用流程。
 
 ## 配置、台账与测试通知
 

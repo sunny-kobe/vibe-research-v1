@@ -15,11 +15,46 @@ WATCH_TYPES = {"回购预案", "回购报告书", "回购实施公告", "回购�
                "股权转让", "签订协议", "业绩预告", "业绩快报", "重大资产重组"}
 
 
+def disclosure_market(symbol):
+    if re.fullmatch(r"6[0-9]{5}", symbol):
+        return "SH"
+    if re.fullmatch(r"[03][0-9]{5}", symbol):
+        return "SZ"
+    raise ValueError("DISCLOSURE_SYMBOL_UNSUPPORTED")
+
+
+def normalize_source(raw, market, symbol):
+    payload = json.loads(raw)
+    rows = payload["data"]["list"] if market == "SH" else payload["data"]
+    result = {}
+    for row in rows:
+        if market == "SH":
+            key = row["art_code"]
+            if not re.fullmatch(r"AN\d{18}", key):
+                raise ValueError("DISCLOSURE_ROW_UNVERIFIED")
+            day, url = row["notice_date"][:10], f"https://pdf.dfcfw.com/pdf/H2_{key}_1.pdf"
+            matched = any(code["stock_code"] == symbol and code["market_code"] == "1" for code in row["codes"])
+            categories = {column["column_name"] for column in row["columns"]}
+        else:
+            key = row["attachPath"]
+            if not re.fullmatch(r"/disc/disk[0-9]+/finalpage/[0-9-]+/[0-9a-f-]+\.pdf", key, flags=re.I):
+                raise ValueError("DISCLOSURE_ROW_UNVERIFIED")
+            day, url = row["publishTime"][:10], "https://disc.static.szse.cn/download" + key
+            matched = symbol in row["secCode"] and row["attachFormat"] == "PDF"
+            categories = set()
+        if key in result or not matched:
+            raise ValueError("DISCLOSURE_ROW_UNVERIFIED")
+        result[key] = day, row["title"], url, categories
+    return result
+
+
 def parse_disclosures(result, symbol, now):
+    market = disclosure_market(symbol)
+    expected_source = "eastmoney" if market == "SH" else "szse"
     envelope = result["envelope"]
     pulled = datetime.fromisoformat(envelope["fetched_at"])
     if (envelope.get("status") != "ok" or envelope.get("symbol") != symbol
-            or envelope.get("market") != "SH" or envelope.get("primary_source") != "eastmoney"
+            or envelope.get("market") != market or envelope.get("primary_source") != expected_source
             or pulled.utcoffset() is None or not now - timedelta(minutes=5) <= pulled <= now):
         raise ValueError("DISCLOSURE_FEED_UNVERIFIED")
     items = envelope["evidence"]
@@ -31,32 +66,30 @@ def parse_disclosures(result, symbol, now):
     if not raw_path.is_relative_to(root):
         raise ValueError("DISCLOSURE_SOURCE_REFERENCE_UNVERIFIED")
     raw = raw_path.read_bytes()
-    notice_rows = json.loads(raw)["data"]["list"]
-    source = {row["art_code"]: row for row in notice_rows}
-    if len(source) != len(notice_rows):
-        raise ValueError("DISCLOSURE_DUPLICATE_SOURCE_ID")
+    source = normalize_source(raw, market, symbol)
     disclosure_date = now.astimezone(CN).date()
     digest = sha256(raw).hexdigest()
     output = []
     seen = set()
     for row in items:
         ident = row["record_key"]
-        original = source[ident]
+        published, original_title, url, categories = source[ident]
         day = date.fromisoformat(row["period"])
         title = row["value"]
-        url = f"https://pdf.dfcfw.com/pdf/H2_{ident}_1.pdf"
-        if (ident in seen or not re.fullmatch(r"AN\d{18}", ident)
-                or row.get("field") != "announcement_title" or row.get("symbol") != symbol
-                or day > disclosure_date or original["notice_date"][:10] != day.isoformat()
-                or not isinstance(title, str) or original["title"] != title or row["note"] != url
-                or not any(code["stock_code"] == symbol and code["market_code"] == "1"
-                           for code in original["codes"])):
+        if (ident in seen or row.get("field") != "announcement_title" or row.get("symbol") != symbol
+                or day > disclosure_date or published != day.isoformat()
+                or title != original_title or row["note"] != url):
             raise ValueError("DISCLOSURE_ROW_UNVERIFIED")
         seen.add(ident)
-        categories = {column["column_name"] for column in original["columns"]}
-        classification = "REPORT" if categories & REPORT_TYPES else "WATCH_ITEM" if categories & WATCH_TYPES else "OTHER"
+        if market == "SZ":
+            report = re.search(r"(?:年度|半年度|第一季度|第三季度)报告(?:全文)?$", title)
+            watch = re.search(r"回购公司A股股份|重大资产重组|业绩预告|业绩快报", title)
+        else:
+            report, watch = categories & REPORT_TYPES, categories & WATCH_TYPES
+        classification = "REPORT" if report else "WATCH_ITEM" if watch else "OTHER"
         output.append({"id": ident, "symbol": symbol, "published_date": day.isoformat(), "title": title,
-                       "categories": sorted(categories), "classification": classification, "source": url,
+                       "categories": sorted(categories), "classification": classification,
+                       "classification_basis": "SOURCE_CATEGORY" if market == "SH" else "TITLE_RULE", "source": url,
                        "source_sha256": digest})
     return output
 
