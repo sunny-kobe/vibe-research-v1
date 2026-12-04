@@ -83,7 +83,16 @@ Dashboard 同时提供仅绑定回环地址的只读查询接口。`GET /api/mon
 VIBE_DASHBOARD_ACCOUNT_CHECKPOINT=.local/history/point.json ./scripts/vibe dashboard
 ```
 
-首页以该对账时点为准显示人民币总资产、现金占比、分账户现金和证券估值，以及按计价币种汇总的估值占比。币种占比使用账本记录的计价币种。收益计算仍由历史现金流报告提供。快照或持仓指纹对不上时隐藏金额。
+首页以该对账时点为准显示人民币总资产、现金占比、分账户现金和证券估值，以及按计价币种汇总的估值占比。快照或持仓指纹不一致时隐藏金额。
+
+同时提供收益清单时，首页用已经确认的现金流水计算累计投资盈亏和收益率。
+
+```sh
+VIBE_DASHBOARD_ACCOUNT_CHECKPOINT=.local/history/point.json \
+VIBE_DASHBOARD_PERFORMANCE_MANIFEST=.local/history/manifest.json ./scripts/vibe dashboard
+```
+
+收益历史末点的时间、金额和对账文件指纹须与首页快照一致。今日收益计算从北京时间零点到同日对账时点的人民币投资盈亏，扣除期间外部净入金。没有零点估值时，保留累计收益并提示待核对日初估值。估值点之间存在外部资金流时，将累计收益率标为近似值。
 
 账户摘要由本机回环 HTTP 服务提供，页面以同源请求读取，响应禁用缓存。配置开启后，本机能够访问该端口的程序可发出符合要求的请求。仅在自己的本地会话开启该视图，账户资料保存在忽略目录。
 

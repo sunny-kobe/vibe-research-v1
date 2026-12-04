@@ -1,10 +1,11 @@
 """Chromium checks exercise the dashboard HTTP routes and JS together."""
 from contextlib import closing, contextmanager
+import csv
 from hashlib import sha256
 from http.client import HTTPConnection
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from shutil import copyfile
 from threading import Thread
@@ -15,12 +16,13 @@ import pytest
 from playwright.sync_api import sync_playwright
 
 from v1_2.calendar import CN
-from v1_2.dashboard import ROOT, server
+from v1_2.dashboard import ROOT, portfolio_summary, server
 
 
 @contextmanager
-def browser_page(root, *, portfolio_checkpoint=None):
-    with server(0, root, portfolio_checkpoint=portfolio_checkpoint) as http:
+def browser_page(root, *, portfolio_checkpoint=None, performance_manifest=None):
+    with server(0, root, portfolio_checkpoint=portfolio_checkpoint,
+                performance_manifest=performance_manifest) as http:
         thread = Thread(target=http.serve_forever, daemon=True)
         thread.start()
         try:
@@ -137,13 +139,16 @@ def test_dashboard_portfolio_requires_local_request_and_shows_reconciled_totals(
     dump(tmp_path / "outputs/v1_1/latest.json", {})
     dump(tmp_path / "outputs/v1_2/latest.json", {})
     observed = datetime.now(CN)
+    midnight = observed.replace(hour=0, minute=0, second=0, microsecond=0)
+    opening_at = midnight.isoformat()
+    prior_trade = (midnight - timedelta(days=1)).isoformat()
     at, day = observed.isoformat(), observed.date().isoformat()
     view, snapshot, ledger, point = [tmp_path / f"{name}.json"
                                     for name in ("view", "snapshot", "ledger", "point")]
     record = {"as_of": at, "source_ref": "synthetic-private-source"}
     dump(view, {"today": day, "method": "average", "issues": [], "legacy": [],
                 "holdings": [{"symbol": "VOO", "shares": 2}],
-                "trades": [{"id": "test-trade", "date": day, "created_at": at, "type": "buy",
+                "trades": [{"id": "test-trade", "date": prior_trade[:10], "created_at": prior_trade, "type": "buy",
                             "symbol": "VOO", "account": "券商样本", "shares": 2}]})
     dump(snapshot, {"version": 1, "accounts": {
         "券商样本": {**record, "long_only": True, "positions": {"VOO": 2},
@@ -159,13 +164,42 @@ def test_dashboard_portfolio_requires_local_request_and_shows_reconciled_totals(
                  "account_snapshot_sha256": sha256(snapshot.read_bytes()).hexdigest()}
     dump(ledger, confirmed)
     dump(point, {"at": at, "holdings_view": view.name, "accounts_snapshot": snapshot.name, "ledger": ledger.name})
-    with browser_page(tmp_path, portfolio_checkpoint=point) as page:
+    opening = tmp_path / "opening.json"
+    opening_ledger = tmp_path / "ledger-open.json"
+    opening_snapshot = json.loads(snapshot.read_bytes())
+    for group in ("accounts", "marks", "fx_cny_per_unit"):
+        for item in opening_snapshot[group].values():
+            item["as_of"] = opening_at
+    opening_snapshot["accounts"]["券商样本"]["cash"]["CNY"] = {"total": 2500, "available": 2500}
+    opening_snapshot["marks"]["VOO"]["price"] = 380
+    dump(opening, opening_snapshot)
+    dump(opening_ledger, confirmed | {"account_snapshot_sha256": sha256(opening.read_bytes()).hexdigest()})
+    journal = tmp_path / "cash.csv"
+    fields = ["id", "at", "account", "currency", "kind", "amount", "pair", "source_ref",
+              "fx_cny_per_unit", "fx_as_of", "fx_source_ref"]
+    with journal.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(fields)
+        writer.writerow(["deposit", at, "券商样本", "CNY", "deposit", 500, "", "synthetic-flow", "", "", ""])
+    manifest = tmp_path / "manifest.json"
+    dump(manifest, {"version": 1, "journal_confirmed": True, "cash_journal": journal.name,
+                    "cash_journal_sha256": sha256(journal.read_bytes()).hexdigest(),
+                    "checkpoints": [{"at": opening_at, "holdings_view": view.name,
+                                     "accounts_snapshot": opening.name, "ledger": opening_ledger.name},
+                                    json.loads(point.read_bytes())]})
+    with browser_page(tmp_path, portfolio_checkpoint=point, performance_manifest=manifest) as page:
         portfolio = page.locator("#portfolio")
         assert "9,300.00" in portfolio.inner_text()
         assert "39.78%" in portfolio.inner_text()
         assert "USD 67.74%" in portfolio.inner_text()
         assert "8,600.00" in portfolio.get_by_role("row").filter(has_text="券商样本").inner_text()
         assert "700.00" in portfolio.get_by_role("row").filter(has_text="银行样本").inner_text()
+        for label in ("今日收益", "累计收益"):
+            assert "280.00" in portfolio.locator("div").filter(has=page.get_by_text(label, exact=True)).inner_text()
+        assert "3.29%" in portfolio.inner_text()
+        previous_day = portfolio_summary(point, observed + timedelta(days=1), performance_manifest=manifest)
+        assert previous_day["performance"]["gain_cny"] == 280
+        assert previous_day["performance"]["today_gain_cny"] is None
         url = "/api/portfolio/summary"
         port = urlsplit(page.url).port
         with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
@@ -182,6 +216,32 @@ def test_dashboard_portfolio_requires_local_request_and_shows_reconciled_totals(
             body = response.read().decode()
             assert "synthetic-private-source" not in body
             assert str(tmp_path) not in body
+            assert "cash_journal_sha256" not in body
+
+        # Equal NAV and date still require the exact same closing confirmation.
+        different_ledger = tmp_path / "different.json"
+        different_ledger.write_bytes(ledger.read_bytes() + b"\n")
+        different_history = json.loads(manifest.read_bytes())
+        different_history["checkpoints"][-1]["ledger"] = different_ledger.name
+        dump(manifest, different_history)
+        page.reload()
+        portfolio.get_by_text("收益历史末点与资产快照不一致", exact=True).wait_for()
+        assert "9,300.00" in portfolio.inner_text()
+
+        # A deposit between valuations should keep the amount and label the return approximate.
+        midpoint = (midnight + (observed - midnight) / 2).isoformat()
+        journal.write_text(journal.read_text().replace(at, midpoint))
+        corrected_history = json.loads(manifest.read_bytes())
+        corrected_history["checkpoints"][-1]["ledger"] = ledger.name
+        corrected_history["cash_journal_sha256"] = sha256(journal.read_bytes()).hexdigest()
+        dump(manifest, corrected_history)
+        page.reload()
+        portfolio.get_by_text("累计收益率（近似）", exact=True).wait_for()
+        assert "280.00" in portfolio.inner_text()
+        journal.write_bytes(journal.read_bytes() + b"\n")
+        page.reload()
+        portfolio.get_by_text("收益历史未通过现金流水对账", exact=True).wait_for()
+        assert "9,300.00" in portfolio.inner_text()
 
         # A changed snapshot can never leave the old totals on a new page load.
         snapshot.write_bytes(snapshot.read_bytes() + b"\n")

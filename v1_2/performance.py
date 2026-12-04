@@ -151,7 +151,7 @@ def investment_xirr(points, invest_flows):
     return result, "SOLVED"
 
 
-def build_report(points, flows, scope):
+def build_report(points, flows, scope, *, include_xirr=True):
     periods = group_journal(points, flows, scope)
     periods_out, investor_flows = [], []
     chain = Decimal(1)
@@ -187,7 +187,7 @@ def build_report(points, flows, scope):
         periods_out.append({"from": left.at.isoformat(), "to": right.at.isoformat(),
                             "start_nav_cny": left.nav, "end_nav_cny": right.nav, "net_external_cny": net_flow,
                             "return": result, "method": "MODIFIED_DIETZ" if approximate else "EXACT_TWR"})
-    annualized, xirr_status = investment_xirr(points, investor_flows)
+    annualized, xirr_status = investment_xirr(points, investor_flows) if include_xirr else (None, "NOT_REQUESTED")
     net = sum(value for _, value in investor_flows)
     return {
         "status": "RECONCILED",
@@ -201,7 +201,7 @@ def build_report(points, flows, scope):
     }
 
 
-def load_report(manifest_path, max_age, now):
+def load_report(manifest_path, max_age, now, *, include_xirr=True):
     root = manifest_path.parent
     manifest = json.loads(manifest_path.read_bytes(), object_pairs_hook=unique_object)
     if type(manifest["version"]) is not int or manifest["version"] != 1 or manifest["journal_confirmed"] is not True:
@@ -218,7 +218,7 @@ def load_report(manifest_path, max_age, now):
             raise PerformanceEvidenceError("CHECKPOINT_ACCOUNT_SCOPE_CHANGED")
         scope = point_scope
         points.append(Checkpoint(at, values["nav_cny"], values["native_cash"], values["fx_rates"], evidence))
-    report = build_report(points, list(read_journal(journal, max_age)), scope)
+    report = build_report(points, list(read_journal(journal, max_age)), scope, include_xirr=include_xirr)
     return {**report, "cash_journal_sha256": journal_hash}
 
 

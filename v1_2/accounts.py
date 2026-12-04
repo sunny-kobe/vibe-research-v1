@@ -267,10 +267,10 @@ def read_checkpoint(entry, root, max_age, now, *, proposed_symbol=None):
     )
     if values is None:
         raise AccountEvidenceError(status["reason"])
-    evidence = {"holdings_sha256": review["holdings_sha256"], "accounts_sha256": fingerprint}
+    evidence = {"holdings_sha256": review["holdings_sha256"], "accounts_sha256": fingerprint,
+                "ledger_sha256": sha256(ledger_raw).hexdigest()}
     if proposed_symbol:
         values["confirmed_ledger"] = ledger
-        evidence["ledger_sha256"] = sha256(ledger_raw).hexdigest()
     return at, scope, values, evidence
 
 

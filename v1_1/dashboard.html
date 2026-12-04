@@ -118,9 +118,29 @@ async function renderPortfolio() {
   ]);
   const currencies = Object.entries(portfolio.currency_values_cny || {}).map(([currency, value]) =>
     currency + ' ' + pct(Number(value) / Number(portfolio.nav_cny)));
-  render('portfolio', '<dl class="asset-totals">' + totals.map(([label, value]) =>
+  const figures = items => '<dl class="asset-totals">' + items.map(([label, value]) =>
     '<div><dt>' + esc(label) + '</dt><dd>' + esc(value) + '</dd></div>').join('') +
-    '</dl><p>对账时点 ' + esc(portfolio.as_of.replace('T', ' ')) +
+    '</dl>';
+  const performance = portfolio.performance;
+  let performanceContent;
+  if (performance?.status === 'RECONCILED') {
+    const rate = performance.twr ?? performance.linked_modified_dietz;
+    const rateLabel = performance.linked_modified_dietz != null ? '累计收益率（近似）' : '累计时间加权收益率';
+    performanceContent = figures([
+      ['今日收益', performance.today_gain_cny == null ? '待核对日初估值' : money(performance.today_gain_cny)],
+      ['累计收益', money(performance.gain_cny)],
+      [rateLabel, rate == null ? '待核验' : pct(Number(rate))],
+    ]) + '<p>累计起点 ' + esc(performance.from.replace('T', ' ')) + '</p>';
+  } else {
+    const messages = {
+      NOT_CONFIGURED: '尚未配置收益历史',
+      UNRECONCILED: '收益历史未通过现金流水对账',
+      CHECKPOINT_MISMATCH: '收益历史末点与资产快照不一致',
+    };
+    performanceContent = '<p>' + esc(messages[performance?.status] || '收益历史暂不可用') + '</p>';
+  }
+  render('portfolio', figures(totals) + performanceContent +
+    '<p>对账时点 ' + esc(portfolio.as_of.replace('T', ' ')) +
     ' · 币种估值占比 ' + esc(currencies.join(' / ')) + '</p>' +
     '<div class="table-scroll" role="region" aria-label="账户资产" tabindex="0">' +
     table(['账户', '类型', '总资产', '现金', '证券'], accounts) + '</div>');

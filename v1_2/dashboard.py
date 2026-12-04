@@ -1,7 +1,9 @@
 """Serve the dashboard and read-only monitor summaries on loopback."""
 from contextlib import closing
+import csv
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timedelta, timezone
+from decimal import DecimalException
 import json
 import os
 from pathlib import Path
@@ -10,9 +12,12 @@ import sqlite3
 from urllib.parse import urlsplit
 
 from .accounts import AccountEvidenceError, read_checkpoint, unique_object
+from .calendar import CN
 from .market_overview import market_overview
 from .monitor import health_snapshot
+from .performance import PerformanceEvidenceError, load_report
 from .state import encode
+from .strategy import load_config
 
 ROOT = Path(__file__).resolve().parents[1]
 AUDIT_PATH = re.compile(r"/outputs/v1_1/runs/[A-Za-z0-9_-]+/(?:summary\.json|"
@@ -34,12 +39,40 @@ def monitor_report(root):
     return value if isinstance(value, dict) else {}
 
 
-def portfolio_summary(path, now):
+def portfolio_performance(manifest, at, nav, evidence, now):
+    if manifest is None:
+        return {"status": "NOT_CONFIGURED"}
+    try:
+        max_age = timedelta(seconds=load_config()["engineering_assumptions"]["ledger_max_age_seconds"])
+        report = load_report(manifest, max_age, now, include_xirr=False)
+    except (AccountEvidenceError, PerformanceEvidenceError) as exc:
+        return {"status": "UNRECONCILED", "reason": str(exc)}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, DecimalException, csv.Error):
+        return {"status": "UNAVAILABLE"}
+    endpoint = {"at": at.isoformat(), "nav_cny": nav, **evidence}
+    if report["checkpoints"][-1] != endpoint:
+        return {"status": "CHECKPOINT_MISMATCH"}
+
+    midnight = now.astimezone(CN).replace(hour=0, minute=0, second=0, microsecond=0)
+    daily = None
+    if midnight < at <= now:
+        midnight_utc = midnight.astimezone(timezone.utc).isoformat()
+        for index, period in enumerate(report["periods"]):
+            if period["from"] == midnight_utc:
+                net_external = sum(period["net_external_cny"] for period in report["periods"][index:])
+                daily = nav - period["start_nav_cny"] - net_external
+                break
+    return {"status": "RECONCILED", "from": report["checkpoints"][0]["at"],
+            "gain_cny": report["gain_cny"], "twr": report["twr"],
+            "linked_modified_dietz": report["linked_modified_dietz"], "today_gain_cny": daily}
+
+
+def portfolio_summary(path, now, *, performance_manifest=None):
     if path is None:
         return {"status": "NOT_CONFIGURED"}
     try:
         point = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
-        at, scope, values, _ = read_checkpoint(point, path.parent, timedelta(0), now)
+        at, scope, values, evidence = read_checkpoint(point, path.parent, timedelta(0), now)
     except AccountEvidenceError as exc:
         return {"status": "UNRECONCILED", "reason": str(exc)}
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
@@ -52,7 +85,8 @@ def portfolio_summary(path, now):
     return {"status": "RECONCILED", "as_of": at.isoformat(), "currency": "CNY",
             "nav_cny": nav, "cash_cny": values["cash_cny"], "securities_cny": values["securities_cny"],
             "cash_weight": values["cash_cny"] / nav,
-            "accounts": accounts, "currency_values_cny": values["by_currency"]}
+            "accounts": accounts, "currency_values_cny": values["by_currency"],
+            "performance": portfolio_performance(performance_manifest, at, nav, evidence, now)}
 
 
 def monitor_status(report):
@@ -229,7 +263,10 @@ class Dashboard(BaseHTTPRequestHandler):
             if not allowed:
                 self.json_response({"status": "FORBIDDEN"}, 403)
                 return
-            self.json_response(portfolio_summary(self.server.portfolio_checkpoint, datetime.now(timezone.utc)))
+            self.json_response(portfolio_summary(
+                self.server.portfolio_checkpoint, datetime.now(timezone.utc),
+                performance_manifest=self.server.performance_manifest,
+            ))
             return
         if path in API_PATHS:
             self.json_response(api_response(path, self.server.report_root, self.server.monitor_db))
@@ -254,15 +291,18 @@ class Dashboard(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def server(port, root=ROOT, monitor_db=None, *, portfolio_checkpoint=None):
+def server(port, root=ROOT, monitor_db=None, *, portfolio_checkpoint=None, performance_manifest=None):
     http = ThreadingHTTPServer(("127.0.0.1", port), Dashboard)
     http.report_root = root.resolve()
     http.monitor_db = Path(monitor_db or os.getenv("VIBE_MONITOR_DB", ROOT / "work" / "v1_2" / "monitor.sqlite3")).resolve()
     http.portfolio_checkpoint = portfolio_checkpoint
+    http.performance_manifest = performance_manifest
     return http
 
 
 if __name__ == "__main__":
     checkpoint = os.getenv("VIBE_DASHBOARD_ACCOUNT_CHECKPOINT")
-    with server(5932, portfolio_checkpoint=Path(checkpoint).expanduser() if checkpoint else None) as http:
+    history = os.getenv("VIBE_DASHBOARD_PERFORMANCE_MANIFEST")
+    with server(5932, portfolio_checkpoint=Path(checkpoint).expanduser() if checkpoint else None,
+                performance_manifest=Path(history).expanduser() if history else None) as http:
         http.serve_forever()
