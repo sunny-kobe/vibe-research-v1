@@ -11,11 +11,13 @@
       "sha256": "1fdf6d29c9905385bdbdaf2d519a25ecd65691b79cda3c06b3ef4939945d9437",
       "summary_page": 2,
       "cash_flow_page": 16,
+      "capital_expenditure_page": 16,
       "values": {
         "revenue_cum": 283452745522,
         "net_profit_parent_cum": 57525672087,
         "net_profit_deducted_cum": 55842395338,
-        "operating_cash_flow_cum": 84276321162
+        "operating_cash_flow_cum": 84276321162,
+        "capital_expenditure_cum": 18969617850
       }
     },
     {
@@ -26,11 +28,13 @@
       "sha256": "2ffa29f2ae598e01a6fa45949dc5df19948c1ce8b58d406a52381b684ec6fe0e",
       "summary_page": 2,
       "cash_flow_page": 17,
+      "capital_expenditure_page": 18,
       "values": {
         "revenue_cum": 254199543240,
         "net_profit_parent_cum": 37863620974,
         "net_profit_deducted_cum": 34126643303,
-        "operating_cash_flow_cum": 52107388420
+        "operating_cash_flow_cum": 52107388420,
+        "capital_expenditure_cum": 15180128197
       }
     }
   ]

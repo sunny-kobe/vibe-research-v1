@@ -192,6 +192,20 @@ def screen_symbol(symbol, threshold, evidence_root, *, financial_snapshot=None, 
                         f"经营现金流净额由 {cash_flow['previous'] / 100_000_000:,.2f} 亿元"
                         f"变为 {cash_flow['current'] / 100_000_000:,.2f} 亿元{growth_text}。"
                     )
+                    if "cash_after_capex" in cash_flow:
+                        after_capex = cash_flow["cash_after_capex"]
+                        if after_capex is None:
+                            item["basis"] += " 两期资本开支证据待核验。"
+                        else:
+                            change = after_capex["growth"]
+                            growth_text = f"，同比 {change:+.2%}" if change is not None else "，同期基数非正"
+                            item["basis"] += (
+                                " 资本开支为购建固定资产、无形资产和其他长期资产支付的现金，"
+                                f"由 {after_capex['previous_capex'] / 100_000_000:,.2f} 亿元"
+                                f"变为 {after_capex['current_capex'] / 100_000_000:,.2f} 亿元。"
+                                f"经营现金流净额减该项支出由 {after_capex['previous'] / 100_000_000:,.2f} 亿元"
+                                f"变为 {after_capex['current'] / 100_000_000:,.2f} 亿元{growth_text}。"
+                            )
                     item["source_refs"].extend(cash_flow["sources"])
     return validate_item(item, now)
 

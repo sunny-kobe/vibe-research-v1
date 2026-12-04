@@ -61,7 +61,8 @@ def test_earnings_compares_matching_periods_and_does_not_invent_growth_from_loss
         earnings_summary(snapshot, metadata, "601899", now)
 
 
-def test_issuer_cash_flow_requires_identical_earnings_and_original_files(tmp_path):
+@pytest.fixture
+def issuer_manifest(tmp_path):
     periods = ("2026-09-30", "2025-09-30")
     expected = tuple(dict(zip(EARNINGS_FIELDS, values, strict=True)) for values in ((120, 16, 14), (100, 12, 10)))
     reports = []
@@ -76,6 +77,12 @@ def test_issuer_cash_flow_requires_identical_earnings_and_original_files(tmp_pat
     file = tmp_path / "issuer.json"
     manifest = {"version": 1, "symbol": "601899", "basis": "CONSOLIDATED_YTD_CNY", "reports": reports}
     file.write_text(json.dumps(manifest))
+    return file, manifest, periods, expected
+
+
+def test_issuer_cash_flow_requires_identical_earnings_and_original_files(issuer_manifest):
+    file, manifest, periods, expected = issuer_manifest
+    reports = manifest["reports"]
     as_of = date(2026, 12, 5)
     result = tie_issuer_reports(file, "601899", periods, expected, as_of)
     assert result["growth"] == Decimal(".5")
@@ -85,6 +92,38 @@ def test_issuer_cash_flow_requires_identical_earnings_and_original_files(tmp_pat
     file.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="ISSUER_REPORT_FINANCIAL_MISMATCH"):
         tie_issuer_reports(file, "601899", periods, expected, as_of)
-    (tmp_path / "2026.pdf").write_bytes(b"%PDF-1.6 changed")
+    assert "cash_after_capex" not in result
+    (file.parent / "2026.pdf").write_bytes(b"%PDF-1.6 changed")
     with pytest.raises(ValueError, match="ISSUER_REPORT_FINGERPRINT_MISMATCH"):
         tie_issuer_reports(file, "601899", periods, expected, as_of)
+
+
+@pytest.mark.parametrize(("prior_expenditure", "prior_page", "previous", "growth"), [
+    (8, 17, 12, Decimal(".5")),
+    (22, 17, -2, None),
+    (None, 17, None, None),
+    (-1, 17, None, None),
+    (8, None, None, None),
+])
+def test_issuer_cash_after_capex_requires_two_valid_periods(issuer_manifest, prior_expenditure,
+                                                         prior_page, previous, growth):
+    file, manifest, periods, expected = issuer_manifest
+    current, prior = manifest["reports"]
+    current["capital_expenditure_page"] = 16
+    current["values"]["capital_expenditure_cum"] = 12
+    if prior_page is not None:
+        prior["capital_expenditure_page"] = prior_page
+    if prior_expenditure is not None:
+        prior["values"]["capital_expenditure_cum"] = prior_expenditure
+    file.write_text(json.dumps(manifest))
+
+    result = tie_issuer_reports(file, "601899", periods, expected, date(2026, 12, 5))
+    assert result["growth"] == Decimal(".5")
+    if previous is None:
+        assert result["cash_after_capex"] is None
+    else:
+        assert result["cash_after_capex"] == {
+            "current_capex": 12, "previous_capex": prior_expenditure,
+            "current": 18, "previous": previous, "growth": growth,
+        }
+        assert "第 2、16、17 页" in result["sources"][1]

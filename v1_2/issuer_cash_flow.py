@@ -6,6 +6,9 @@ from urllib.parse import urlsplit
 
 from .accounts import amount, unique_object
 
+CAPEX_FIELD = "capital_expenditure_cum"
+CAPEX_PAGE = "capital_expenditure_page"
+
 OFFICIAL_HOSTS = {"www1.hkexnews.hk", "static.sse.com.cn", "static.cninfo.com.cn",
                   "dataclouds.cninfo.com.cn", "disc.static.szse.cn"}
 
@@ -20,7 +23,8 @@ def tie_issuer_reports(path, symbol, periods, expected, day):
     if len(reports) != 2 or set(by_period) != set(periods):
         raise ValueError("ISSUER_REPORT_PERIOD_MISMATCH")
 
-    cash, references = [], []
+    cash, capex, references = [], [], []
+    capex_requested = False
     directory = path.parent.resolve()
     for period, earnings in zip(periods, expected, strict=True):
         row = by_period[period]
@@ -42,9 +46,34 @@ def tie_issuer_reports(path, symbol, periods, expected, day):
             raise ValueError("ISSUER_REPORT_PAGE_INVALID")
         if any(amount(row["values"][field]) != value for field, value in earnings.items()):
             raise ValueError("ISSUER_REPORT_FINANCIAL_MISMATCH")
-        cash.append(amount(row["values"]["operating_cash_flow_cum"]))
-        references.append(f"发行人季报 {row['source']} PDF 第 {pages[0]}、{pages[1]} 页 SHA-256 {digest}")
+        values = row["values"]
+        cash.append(amount(values["operating_cash_flow_cum"]))
+        capex_requested |= CAPEX_FIELD in values or CAPEX_PAGE in row
+        capex_page = row.get(CAPEX_PAGE)
+        try:
+            expenditure = amount(values[CAPEX_FIELD])
+            if expenditure < 0 or type(capex_page) is not int or capex_page < 1:
+                raise ValueError("ISSUER_REPORT_CAPEX_INVALID")
+        except (KeyError, ValueError):
+            capex.append(None)
+        else:
+            capex.append(expenditure)
+            pages = (*pages, capex_page)
+        page_list = "、".join(str(page) for page in sorted(set(pages)))
+        references.append(f"发行人季报 {row['source']} PDF 第 {page_list} 页 SHA-256 {digest}")
     current, previous = cash
-    return {"current": current, "previous": previous,
-            "growth": current / previous - 1 if previous > 0 else None,
-            "sources": references}
+    result = {"current": current, "previous": previous,
+              "growth": current / previous - 1 if previous > 0 else None,
+              "sources": references}
+    if capex_requested:
+        result["cash_after_capex"] = None
+        current_capex, previous_capex = capex
+        if current_capex is not None and previous_capex is not None:
+            current_cash = current - current_capex
+            previous_cash = previous - previous_capex
+            result["cash_after_capex"] = {
+                "current_capex": current_capex, "previous_capex": previous_capex,
+                "current": current_cash, "previous": previous_cash,
+                "growth": current_cash / previous_cash - 1 if previous_cash > 0 else None,
+            }
+    return result
