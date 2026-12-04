@@ -626,6 +626,8 @@ def test_hsidi_worker_restarts_comparison_from_last_persisted_window(tmp_path, m
                         lambda *_: ({"session": "IN_SESSION", "breadth": None}, []))
     monkeypatch.setattr(Monitor, "quotes", lambda *_: {})
     monkeypatch.setattr(Monitor, "bars", lambda *_: (None, None))
+    monkeypatch.setattr("v1_2.monitor.fetch_iopv_snapshot",
+                        lambda _: ({"value": 1.2, "snapshot_at": stamp.isoformat()}, "snapshot body"))
 
     def roster(prior, capture):
         assert prior.isoformat() == "2026-12-03"
@@ -646,6 +648,7 @@ def test_hsidi_worker_restarts_comparison_from_last_persisted_window(tmp_path, m
     stamp += timedelta(minutes=5)
     second = Monitor(cfg, *paths).acquire(False)
     assert second["hk_live_breadth"]["improving"] is True
+    assert second["hk_iopv_observation"]["status"] == "UNVERIFIED_TIMESTAMP"
     stage = second["results"]["520500"]["stages"]["S1-A"]
     assert stage["status"] == "UNKNOWN" and "HK_IOPV_EVIDENCE" in stage["missing"]
     with closing(connect(paths[0])) as db:

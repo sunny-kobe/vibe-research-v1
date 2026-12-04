@@ -22,6 +22,7 @@ from .market import (Quote, complete_bars, eastmoney_bars, eastmoney_quote, fina
                      quote_quality, tencent_bars, tencent_quotes)
 from .hk_breadth import fetch_close_breadth, fetch_live_members, fetch_live_roster, live_breadth
 from .hk_sources import fetch_hk_context
+from .iopv import fetch_iopv_snapshot, iopv_observation
 from .review_agenda import scan_archive, sync_local_events
 from .state import connect, drain, encode, queue, read_summary, send
 from .strategy import DEFAULT_CONFIG, evaluate, load_config
@@ -194,32 +195,37 @@ class Monitor:
         now = clock()
         day = now.astimezone(HK).date()
         if coverage(day, "HK")["status"] == "NOT_VERIFIED":
-            return {"session": None}, None
+            return {"session": None}, None, None
         context, source_attempts = fetch_hk_context(now, max_age, clock)
         attempts.extend(source_attempts)
         if context["session"] != "IN_SESSION" or not any(
             spec.get("hk_index") == "HSIDI" for spec in self.universe.values()
         ):
-            return context, None
+            return context, None, None
+        iopv = None
+        if "520500" in self.universe:
+            snapshot = self.source("cn:520500_iopv", "eastmoney", fetch_iopv_snapshot, lambda value: value, attempts)
+            iopv = (iopv_observation(snapshot, clock(), max_age) if snapshot is not None
+                    else {"status": "UNKNOWN", "reason": attempts[-1]["reason"]})
         try:
             prior = previous_trading_day(day, "HK")
         except ValueError:
-            return context, {"status": "UNKNOWN", "reason": "HK_ROSTER_DATE_NOT_VERIFIED"}
+            return context, {"status": "UNKNOWN", "reason": "HK_ROSTER_DATE_NOT_VERIFIED"}, iopv
         if self.hk_roster is None or self.hk_roster["date"] != prior.isoformat():
             self.hk_roster = self.source("hk:hsidi_live_roster", "hsi-official",
                                          lambda capture: fetch_live_roster(prior, capture), lambda value: value,
                                          attempts)
         if self.hk_roster is None:
-            return context, {"status": "UNKNOWN", "reason": attempts[-1]["reason"]}
+            return context, {"status": "UNKNOWN", "reason": attempts[-1]["reason"]}, iopv
         earlier = previous.get("hk_live_breadth", {}) if previous.get("config_sha256") == self.config_id else {}
         breadth = self.source("hk:hsidi_live_quotes", "tencent",
                               lambda capture: fetch_live_members(self.hk_roster, capture),
                               lambda quotes: live_breadth(quotes, self.hk_roster, cutoff, clock(), max_age, earlier),
                               attempts)
         if breadth is None:
-            return context, {"status": "UNKNOWN", "reason": attempts[-1]["reason"]}
+            return context, {"status": "UNKNOWN", "reason": attempts[-1]["reason"]}, iopv
         context["breadth"] = breadth
-        return context, breadth
+        return context, breadth, iopv
 
     def acquire(self, end):
         now = datetime.now(timezone.utc)
@@ -281,10 +287,10 @@ class Monitor:
                                 completed_windows[key] = cutoff, bars, source, source_round
                             attempts.extend(local_attempts)
 
-            hk_context = hk_live = None
+            hk_context = hk_live = hk_iopv = None
             if cutoff and any(spec.get("hk_evidence_required") and spec["role"] != "watch"
                               for spec in self.universe.values()):
-                hk_context, hk_live = self.collect_hk(cutoff, previous, attempts)
+                hk_context, hk_live, hk_iopv = self.collect_hk(cutoff, previous, attempts)
 
             stamp = datetime.now(timezone.utc)
             final_day = stamp.astimezone(CN).date()
@@ -303,7 +309,7 @@ class Monitor:
                 cutoff = None
                 intraday = {}
                 completed_windows = {}
-                hk_context = hk_live = None
+                hk_context = hk_live = hk_iopv = None
             if status == "IN_SESSION":
                 for key, packet in list(quotes.items()):
                     valid = quote_quality(packet["quote"], key, stamp, self.params["quote_max_age_seconds"],
@@ -407,6 +413,8 @@ class Monitor:
                 report["hk_close_breadth"] = hk_close
             if hk_live is not None:
                 report["hk_live_breadth"] = hk_live
+            if hk_iopv is not None:
+                report["hk_iopv_observation"] = hk_iopv
             if self.decision_archive is not None:
                 agenda = scan_archive(self.decision_archive, stamp)
                 sync_local_events(db, agenda, stamp)

@@ -329,6 +329,7 @@ async function monitoring() {
   const trend = Object.entries(report.daily_trend || {});
   const hkClose = report.hk_close_breadth;
   const hkLive = report.hk_live_breadth;
+  const hkIopv = report.hk_iopv_observation;
   render('monitor', '<p>状态 ' + esc(healthy ? report.status : 'STALE') +
     ' · 行情时间 ' + esc(report.latest_valid_quote_at) + ' · 运行 ' + esc(report.run_id) +
     ' · 报告 ' + esc(report.report_version) + ' · 规则 ' + esc(report.rule_version) +
@@ -343,6 +344,9 @@ async function monitoring() {
       esc(hkLive.as_of) + ' · 上涨 ' + esc(hkLive.advancing) + ' / ' + esc(hkLive.total) +
       ' · 下跌 ' + esc(hkLive.declining) + ' · 平盘 ' + esc(hkLive.unchanged) +
       ' · 成分来源日期 ' + esc(hkLive.roster_date) : '待核验') + '</p>' : '') +
+    (hkIopv ? '<p>520500 参考净值 ' + (hkIopv.status === 'UNVERIFIED_TIMESTAMP' ?
+      esc(hkIopv.value) + ' 元 · 行情更新时间 ' + esc(hkIopv.snapshot_at) + ' · 参考净值时点待核验' :
+      hkIopv.status === 'STALE' ? '已过期 · 行情更新时间 ' + esc(hkIopv.snapshot_at) : '待核验') + '</p>' : '') +
     (hkClose?.date ? '<p>恒生创新药指数收盘参与度 ' + esc(hkClose.date) +
       (hkClose.status === 'PASS' ? ' · 上涨 ' + esc(hkClose.advancing) + ' / ' + esc(hkClose.total) +
       ' · 下跌 ' + esc(hkClose.declining) + ' · 平盘 ' + esc(hkClose.unchanged) : ' · 待核验') + '</p>' : '') +
