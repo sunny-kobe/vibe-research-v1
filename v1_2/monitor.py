@@ -352,7 +352,13 @@ class Monitor:
                 stages = evaluate(code, bars or [], quote, "PASS" if quote_gate else "UNKNOWN",
                                   peers, self.config, evaluated_at, self.ledger, hk, prior_bars, self.holdings_view,
                                   self.accounts_snapshot)
+                reentry = self.structural_reentry_waits(db, code, cutoff)
                 for path, stage in stages.items():
+                    if path in reentry:
+                        stage["reentry"] = reentry[path]
+                        if stage["status"] == "TECHNICAL_TRIGGER":
+                            stage["status"] = "REENTRY_WAIT"
+                            stage["buy_permission"] = "WITHHELD"
                     stage["evidence"] = {"round_id": rid, "rule_version": self.config["rule_version"],
                                          "implementation_version": self.config["implementation_version"], "quote": asdict(quote) if quote else None,
                                          "quote_quality": packet.get("quality"),
@@ -495,6 +501,20 @@ class Monitor:
                     f"计划亏损 {stage['planned_loss_cny']:.2f}，跳空压力 {stage['gap_loss_cny']:.2f}。"
                     f"条件估算金额上限 {stage['planned_cost_cny']:.2f} 元，需复核共用余额。")
             queue(db, key, text, "SIGNAL", stamp.isoformat(), (stamp + timedelta(minutes=5)).isoformat())
+
+    def structural_reentry_waits(self, db, code, cutoff):
+        waits = {}
+        for event_id, path, closed_at in db.execute(
+            """SELECT id, path, closed_at FROM events
+               WHERE symbol=? AND config_id=? AND close_reason='STRUCTURE_INVALIDATED'
+                 AND julianday(closed_at) >= julianday(?)
+               ORDER BY julianday(closed_at) DESC, rowid DESC""",
+            (code, self.config_id, cutoff.isoformat()),
+        ):
+            if datetime.fromisoformat(closed_at) >= cutoff:
+                waits.setdefault(path, {"reason": "WAIT_FOR_BAR_AFTER_STRUCTURAL_INVALIDATION",
+                                        "event_id": event_id, "invalidated_at": closed_at})
+        return waits
 
     def invalidate(self, db, code, quote, stamp):
         for key, path, at, payload, config_id in db.execute(

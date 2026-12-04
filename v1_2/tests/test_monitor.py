@@ -654,3 +654,54 @@ def test_hsidi_worker_restarts_comparison_from_last_persisted_window(tmp_path, m
     with closing(connect(paths[0])) as db:
         assert db.execute("SELECT COUNT(*) FROM outbox").fetchone() == (0,)
         assert db.execute("SELECT COUNT(*) FROM attempts WHERE scope='hk:hsidi_live_quotes' AND raw IS NOT NULL").fetchone() == (2,)
+
+
+def test_worker_waits_for_bar_after_structural_invalidation_even_after_restart(tmp_path, monkeypatch):
+    cfg = load_config()
+    cfg["universe"] = {"159915": cfg["universe"]["159915"]}
+    paths = tmp_path / "events.db", tmp_path / "missing.json", tmp_path / "latest.json"
+    now = datetime(2026, 12, 1, 10, 0, 10, tzinfo=CN)
+    price = 10.1
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    def quotes(_, symbols, mode, attempts):
+        return {key: {"quote": replace(quote(now, price), symbol=key), "source": "fixture"}
+                for key in symbols}
+
+    monkeypatch.setattr("v1_2.monitor.datetime", Frozen)
+    monkeypatch.setattr(Monitor, "quotes", quotes)
+    monkeypatch.setattr(Monitor, "bars", lambda *_: (([], []), "fixture"))
+    monkeypatch.setattr("v1_2.monitor.evaluate", lambda *_: {
+        "S1-A": {"status": "TECHNICAL_TRIGGER", "invalidation": 9.9, "do_not_chase_above": 10.5,
+                 "buy_permission": "WITHHELD", "funding": {"status": "PENDING_VERIFICATION"}},
+        "S1-B": {"status": "NO_SIGNAL"},
+    })
+    worker = Monitor(cfg, *paths)
+    first = worker.acquire(False)
+    assert first["results"]["159915"]["stages"]["S1-A"]["status"] == "TECHNICAL_TRIGGER"
+
+    now += timedelta(minutes=5)
+    price = 9.8
+    invalid = worker.acquire(False)["results"]["159915"]["stages"]["S1-A"]
+    assert invalid["status"] == "REENTRY_WAIT"
+    assert invalid["reentry"]["reason"] == "WAIT_FOR_BAR_AFTER_STRUCTURAL_INVALIDATION"
+
+    now += timedelta(seconds=45)
+    price = 10.1
+    second = Monitor(cfg, *paths)
+    same_window = second.acquire(False)["results"]["159915"]["stages"]["S1-A"]
+    assert same_window["status"] == "REENTRY_WAIT"
+    assert same_window["reentry"] == invalid["reentry"]
+
+    now += timedelta(minutes=5)
+    ready = second.acquire(False)["results"]["159915"]["stages"]["S1-A"]
+    assert ready["status"] == "TECHNICAL_TRIGGER"
+    with closing(connect(paths[0])) as db:
+        assert list(db.execute("SELECT close_reason FROM events ORDER BY rowid")) == [
+            ("STRUCTURE_INVALIDATED",), (None,),
+        ]
+        assert db.execute("SELECT COUNT(*) FROM outbox").fetchone() == (0,)

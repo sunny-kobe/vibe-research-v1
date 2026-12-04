@@ -250,6 +250,7 @@ python -m v1_2.maintenance prune work/v1_2/monitor.sqlite3 \
 
 ## 配置、台账与测试通知
 
+- S1 结构失效后，Worker 读取 SQLite 的失效时间。同标的同路径若只有失效前完成的 5 分钟 K 线，即使报价回升也显示 `REENTRY_WAIT`，等失效后首根完整 K 线才能重新评估。
 - [策略配置](v1_2/strategy-v3.5.json) 记录 V3.5 目标、正式条款核对状态和工程假设。用 `VIBE_MONITOR_CONFIG` 指向本地副本。正式通知同时要求规则、真实盘中数据及手机通知验收通过。
 - `VIBE_LEDGER_PATH` 默认为 `.local/ledger.json`。确认字段包括 `confirmed`、带时区的 `confirmed_at`、`currency`（CNY）、`global_book_complete`、`leverage`、`positions`（证券及合计数量）、`fills`（每笔含 `symbol`、`deployed_cny`，本轮卖出仍占累计额度）及风险额度 `pending_cny`、`remaining_loss_budget_cny`、`open_risk_cny`、`remaining_theme_budget_cny`。其中 `pending_cny` 只录入尚未从券商可用现金扣除的计划预留。旧字段 `cash_cny`、`global_nav_cny`、`global_equity_cny` 仍可供无账户快照的 Shadow 审核。
 - `VIBE_STOCK_API_BIN` 可指定本地 stock-api 2.7.5。其核验过的行情响应缺少完整时间戳和盘口，只记录补充证据。
