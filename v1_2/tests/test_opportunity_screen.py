@@ -1,10 +1,13 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
+from hashlib import sha256
+import json
 
 import pandas as pd
 import pytest
 
 from v1_2.opportunity_screen import EARNINGS_FIELDS, earnings_summary, validate_history
+from v1_2.issuer_cash_flow import tie_issuer_reports
 
 
 def test_pe_rank_excludes_current_suspensions_and_nonpositive_history(tmp_path):
@@ -56,3 +59,32 @@ def test_earnings_compares_matching_periods_and_does_not_invent_growth_from_loss
     items[-1]["period"] = "2025-06-30"
     with pytest.raises(ValueError, match="SAME_PERIOD_FINANCIALS_INCOMPLETE"):
         earnings_summary(snapshot, metadata, "601899", now)
+
+
+def test_issuer_cash_flow_requires_identical_earnings_and_original_files(tmp_path):
+    periods = ("2026-09-30", "2025-09-30")
+    expected = tuple(dict(zip(EARNINGS_FIELDS, values, strict=True)) for values in ((120, 16, 14), (100, 12, 10)))
+    reports = []
+    for period, values, cash in zip(periods, expected, (30, 20), strict=True):
+        year = period[:4]
+        pdf = tmp_path / f"{year}.pdf"
+        pdf.write_bytes(f"%PDF-1.6 synthetic fixture {year}".encode())
+        reports.append({"period": period, "publication_date": year + "-10-23", "summary_page": 2,
+                        "cash_flow_page": 16, "source": f"https://www1.hkexnews.hk/example/{year}.pdf",
+                        "file": pdf.name, "sha256": sha256(pdf.read_bytes()).hexdigest(),
+                        "values": values | {"operating_cash_flow_cum": cash}})
+    file = tmp_path / "issuer.json"
+    manifest = {"version": 1, "symbol": "601899", "basis": "CONSOLIDATED_YTD_CNY", "reports": reports}
+    file.write_text(json.dumps(manifest))
+    as_of = date(2026, 12, 5)
+    result = tie_issuer_reports(file, "601899", periods, expected, as_of)
+    assert result["growth"] == Decimal(".5")
+    assert (result["current"], result["previous"]) == (30, 20)
+    assert all("第 2、16 页" in reference for reference in result["sources"])
+    reports[0]["values"]["net_profit_deducted_cum"] = 13
+    file.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="ISSUER_REPORT_FINANCIAL_MISMATCH"):
+        tie_issuer_reports(file, "601899", periods, expected, as_of)
+    (tmp_path / "2026.pdf").write_bytes(b"%PDF-1.6 changed")
+    with pytest.raises(ValueError, match="ISSUER_REPORT_FINGERPRINT_MISMATCH"):
+        tie_issuer_reports(file, "601899", periods, expected, as_of)

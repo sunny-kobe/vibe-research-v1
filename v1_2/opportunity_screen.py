@@ -5,13 +5,15 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
 from io import StringIO
+import json
 from pathlib import Path
 import re
 
 from v1_1.data_quality import fetch_endpoint
 
-from .accounts import amount, timestamp
+from .accounts import amount, timestamp, unique_object
 from .calendar import CN, previous_trading_day, sessions
+from .issuer_cash_flow import tie_issuer_reports
 from .opportunities import validate_item, write_pool
 from .research_snapshot import read_snapshot
 from .state import encode
@@ -125,10 +127,11 @@ def earnings_summary(snapshot, metadata, symbol, now):
     prior_margin = previous_values["net_profit_deducted_cum"] / previous_values["revenue_cum"]
     return {"period": latest.isoformat(), "prior_period": prior.isoformat(), "growth": growth,
             "deducted_margin_change": margin - prior_margin,
+            "earnings": (current_values, previous_values),
             "source_ref": f"新浪财务摘要 SHA-256 {metadata['sha256']} 证据 " + ", ".join(row["id"] for row in rows)}
 
 
-def screen_symbol(symbol, threshold, evidence_root, *, financial_snapshot=None):
+def screen_symbol(symbol, threshold, evidence_root, *, financial_snapshot=None, issuer_report=None):
     if not CN_STOCK.fullmatch(symbol):
         raise ValueError("ONLY_CN_MAINLAND_STOCKS_SUPPORTED")
     result = fetch_endpoint("fetch_pe_history", symbol, out_root=evidence_root / symbol)
@@ -161,6 +164,8 @@ def screen_symbol(symbol, threshold, evidence_root, *, financial_snapshot=None):
             finances = earnings_summary(*financial_snapshot, symbol, now)
         except (ValueError, KeyError, TypeError, AttributeError):
             item["basis"] += " 同期财务证据待核验。"
+            if issuer_report is not None:
+                item["basis"] += " 发行人季报待核验。"
         else:
             growth = finances["growth"]
             labels = ("营收", "归母净利润", "扣非净利润")
@@ -172,6 +177,22 @@ def screen_symbol(symbol, threshold, evidence_root, *, financial_snapshot=None):
             item["basis"] += (f" 新浪财务摘要累计口径 {finances['period']} 对 {finances['prior_period']}，"
                               + "、".join(observations) + f"，扣非净利率变化 {points:+.2f} 个百分点。")
             item["source_refs"].append(finances["source_ref"])
+            if issuer_report is not None:
+                try:
+                    cash_flow = tie_issuer_reports(issuer_report, symbol,
+                                                   (finances["period"], finances["prior_period"]),
+                                                   finances["earnings"], now.astimezone(CN).date())
+                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                    item["basis"] += " 发行人季报待核验。"
+                else:
+                    change = cash_flow["growth"]
+                    growth_text = f"，同比 {change:+.2%}" if change is not None else "，同期基数非正"
+                    item["basis"] += (
+                        f" 两期发行人季报的营收、归母和扣非均与摘要一致。"
+                        f"经营现金流净额由 {cash_flow['previous'] / 100_000_000:,.2f} 亿元"
+                        f"变为 {cash_flow['current'] / 100_000_000:,.2f} 亿元{growth_text}。"
+                    )
+                    item["source_refs"].extend(cash_flow["sources"])
     return validate_item(item, now)
 
 
@@ -182,6 +203,7 @@ def main():
     parser.add_argument("--max-percentile", required=True)
     parser.add_argument("--evidence-root", type=Path, required=True)
     parser.add_argument("--financial-snapshot", action="append", type=Path, default=[])
+    parser.add_argument("--issuer-report", action="append", type=Path, default=[])
     args = parser.parse_args()
     try:
         threshold = amount(args.max_percentile)
@@ -198,7 +220,15 @@ def main():
             if symbol not in args.symbols or symbol in snapshots:
                 raise ValueError("FINANCIAL_SNAPSHOT_SCOPE_MISMATCH")
             snapshots[symbol] = snapshot, metadata
-        items = [screen_symbol(symbol, threshold, args.evidence_root, financial_snapshot=snapshots.get(symbol))
+        reports = {}
+        for path in args.issuer_report:
+            data = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+            symbol = data["symbol"]
+            if symbol not in snapshots or symbol in reports:
+                raise ValueError("ISSUER_REPORT_SCOPE_MISMATCH")
+            reports[symbol] = path
+        items = [screen_symbol(symbol, threshold, args.evidence_root,
+                               financial_snapshot=snapshots.get(symbol), issuer_report=reports.get(symbol))
                  for symbol in args.symbols]
         write_pool(args.output, items)
         print(encode({"items": [{"symbol": row["symbol"], "classification": row["classification"]}
