@@ -137,3 +137,24 @@ def participating_stage(checks, participating):
     if participating is None:
         return daily_stage("UNKNOWN", price_pass, ["SAME_DAY_PEER_PARTICIPATION"], checks=checks)
     return daily_stage("CANDIDATE" if price_pass and participating else "NO_SIGNAL", price_pass, checks=checks)
+
+
+
+def apply_hsidi_close(report, evidence):
+    """Attach completed participation to an already evaluated same-day close."""
+    if report.get("session_date") != evidence.get("date"):
+        return report
+    comparison = evidence.get("comparison", {})
+    participating = comparison.get("improving") if (
+        evidence.get("status") == "PASS" and comparison.get("status") == "PASS"
+    ) else None
+    stages = dict(report["stages"])
+    for name in ("S2", "S3"):
+        stage = stages[name]
+        if stage["price_pass"] is None:
+            continue
+        price_checks = {key: value for key, value in stage["checks"].items() if key != "peer_participation"}
+        stages[name] = participating_stage(price_checks, participating)
+        if participating is None:
+            stages[name]["missing"] = ["HSIDI_CLOSE_PARTICIPATION"]
+    return report | {"stages": stages, "hsidi_close_participation": evidence}

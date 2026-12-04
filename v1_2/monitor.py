@@ -17,7 +17,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from .calendar import CN, HK, coverage, latest_complete_end, phase, previous_trading_day, sessions
-from .daily_trend import evaluate_daily_trend
+from .daily_trend import apply_hsidi_close, evaluate_daily_trend
 from .market import (Quote, complete_bars, eastmoney_bars, eastmoney_quote, final_daily_bar,
                      quote_quality, tencent_bars, tencent_quotes)
 from .hk_breadth import fetch_close_breadth, fetch_live_members, fetch_live_roster, live_breadth
@@ -389,15 +389,23 @@ class Monitor:
                     queue(db, str_id(rid, level), f"Vibe Research {level}", level,
                           stamp.isoformat(), (stamp + timedelta(minutes=5)).isoformat())
             hk_close = previous.get("hk_close_breadth")
+            comparison = (hk_close or {}).get("comparison", {})
+            hk_close_complete = (hk_close and hk_close["status"] == "PASS" and (
+                comparison.get("status") == "PASS" or comparison.get("reason") == "HK_CLOSE_COHORT_CHANGED"
+            ))
             if (status == "CLOSED" and sessions(day) and coverage(day, "HK")["status"] != "NOT_VERIFIED"
                     and any(spec.get("hk_index") == "HSIDI" for spec in self.universe.values())
                     and (not hk_close or hk_close["date"] != str(day) or (
-                        hk_close["status"] != "PASS" and stamp >=
+                        not hk_close_complete and stamp >=
                         datetime.fromisoformat(hk_close["checked_at"]) + timedelta(minutes=10)
                     ))):
                 checked = fetch_close_breadth(day, stamp, attempts)
                 if checked.get("reason") != "HK_SESSION_CLOSE_PENDING":
                     hk_close = checked | {"checked_at": stamp.isoformat()}
+            if status == "CLOSED" and hk_close and hk_close["date"] == str(day):
+                for code, spec in self.universe.items():
+                    if spec.get("hk_index") == "HSIDI" and code in daily_trend:
+                        daily_trend[code] = apply_hsidi_close(daily_trend[code], hk_close)
             report = {"run_id": rid, "report_version": self.config["report_version"],
                       "rule_version": self.config["rule_version"], "mode": self.config["mode"],
                       "formal_rule_status": self.config["formal_rule_status"], "config_sha256": self.config_id,

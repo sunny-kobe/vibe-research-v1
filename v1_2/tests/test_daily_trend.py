@@ -98,3 +98,79 @@ def test_worker_binds_confirmed_daily_peer_histories_and_reuses_closed_result(tm
     later = monitor.acquire(False)
     assert later["daily_trend"] == first["daily_trend"]
     assert not later["attempts"]
+
+
+def test_hsidi_close_updates_only_same_day_s2_s3_price_diagnostics():
+    from v1_2.daily_trend import apply_hsidi_close
+
+    report = evaluate_daily_trend(history(), {}, [], AFTER_CLOSE, closing_verified=True)
+    assert report["stages"]["S2"]["status"] == "UNKNOWN"
+    assert report["stages"]["S3"]["status"] == "UNKNOWN"
+    valid = {"status": "PASS", "date": "2026-12-01",
+             "comparison": {"status": "PASS", "improving": True}}
+    ready = apply_hsidi_close(report, valid)
+    assert ready["stages"]["S2"]["status"] == ready["stages"]["S3"]["status"] == "CANDIDATE"
+    assert ready["stages"]["S4"] == report["stages"]["S4"]
+    assert all(row["buy_permission"] == "WITHHELD" for row in ready["stages"].values())
+    assert apply_hsidi_close(report, valid | {"date": "2026-11-30"}) == report
+    weak = apply_hsidi_close(report, valid | {"comparison": {"status": "PASS", "improving": False}})
+    assert weak["stages"]["S2"]["status"] == "NO_SIGNAL"
+    changed = apply_hsidi_close(report, valid | {"comparison": {"status": "UNKNOWN"}})
+    assert changed["stages"]["S3"]["missing"] == ["HSIDI_CLOSE_PARTICIPATION"]
+
+
+def test_hsidi_close_comparison_blocks_roster_changes_and_checks_both_conditions():
+    from decimal import Decimal
+
+    from v1_2.hk_breadth import compare_close_breadth
+
+    def members(changes):
+        return {symbol: (Decimal(10), Decimal(change), Decimal(1)) for symbol, change in changes.items()}
+
+    prior = members({"a": 1, "b": -1, "c": -1, "d": -1, "e": 0})
+    still_weak = members({"a": 1, "b": 1, "c": -1, "d": -1, "e": -1})
+    improved = members({"a": 1, "b": 1, "c": 1, "d": -1, "e": -1})
+    assert compare_close_breadth(still_weak, prior) == {"status": "PASS", "previous_advancing": 1, "improving": False}
+    assert compare_close_breadth(improved, prior)["improving"] is True
+    assert compare_close_breadth({k: v for k, v in improved.items() if k != "e"}, prior)["reason"] == "HK_CLOSE_COHORT_CHANGED"
+
+
+def test_worker_adds_hk_comparison_after_a_confirmed_mainland_close(tmp_path, monkeypatch):
+    from v1_2.monitor import Monitor
+    from v1_2.strategy import load_config
+
+    clock = AFTER_CLOSE
+    comparisons = []
+    bars = history()
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    def fetch_hk_close(day, now, attempts):
+        comparisons.append(now)
+        if now.astimezone(CN).minute < 15:
+            return {"status": "UNKNOWN", "reason": "HK_SESSION_CLOSE_PENDING"}
+        return {"status": "PASS", "date": day.isoformat(),
+                "comparison": {"status": "PASS", "improving": True}}
+
+    def mainland_close(_, candidates, quotes, daily, stamp, rid, attempts):
+        daily["520500"] = {"date": "2026-12-01"}
+        return {"520500": evaluate_daily_trend(bars, {}, [], stamp, closing_verified=True)}
+
+    monkeypatch.setattr("v1_2.monitor.datetime", Frozen)
+    monkeypatch.setattr("v1_2.monitor.fetch_close_breadth", fetch_hk_close)
+    monkeypatch.setattr(Monitor, "quotes", lambda *_: {})
+    monkeypatch.setattr(Monitor, "closed_trends", mainland_close)
+    config = load_config()
+    config["universe"] = {"520500": config["universe"]["520500"]}
+    worker = Monitor(config, tmp_path / "events.db", tmp_path / "ledger.json", tmp_path / "report.json")
+    early = worker.acquire(False)
+    assert early["daily_confirmed"] is True
+    assert early["daily_trend"]["520500"]["stages"]["S2"]["status"] == "UNKNOWN"
+    clock += timedelta(minutes=20)
+    late = worker.acquire(False)
+    assert late["daily_trend"]["520500"]["stages"]["S2"]["status"] == "CANDIDATE"
+    assert worker.acquire(False)["daily_trend"] == late["daily_trend"]
+    assert len(comparisons) == 2

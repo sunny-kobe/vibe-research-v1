@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
-from .calendar import HK, phase, sessions
+from .calendar import HK, phase, previous_trading_day, sessions
 from .hk_sources import HSIDI_VALUES_URL
 from .market import QUOTE_LINE, read
 
@@ -156,6 +156,36 @@ def live_breadth(snapshot, roster, cutoff, now, max_age, previous):
                      "improving": result["advancing"] > baseline if baseline is not None else None}
 
 
+def compare_close_breadth(current, previous):
+    if current.keys() != previous.keys():
+        return {"status": "UNKNOWN", "reason": "HK_CLOSE_COHORT_CHANGED"}
+    advancing = sum(row[1] > 0 for row in current.values())
+    declining = sum(row[1] < 0 for row in current.values())
+    previous_advancing = sum(row[1] > 0 for row in previous.values())
+    return {"status": "PASS", "previous_advancing": previous_advancing,
+            "improving": advancing > previous_advancing and advancing > declining}
+
+
+def close_comparison(metadata, current, day, now, attempts):
+    raw = None
+    try:
+        prior = previous_trading_day(day, "HK")
+        source = report_url(metadata, prior)
+        pdf = read(source)
+        raw = b64encode(pdf).decode("ascii")
+        previous = parse_constituents(pdf, prior)
+        result = compare_close_breadth(current, previous) | {
+            "previous_date": prior.isoformat(), "previous_source": source,
+            "previous_sha256": sha256(pdf).hexdigest(),
+        }
+    except (OSError, PyPdfError, ValueError, IndexError, KeyError, TypeError, InvalidOperation) as exc:
+        result = {"status": "UNKNOWN", "reason": f"HK_PREVIOUS_CLOSE_REPORT:{exc}"}
+    attempts.append({"scope": "hk:hsidi_previous_members", "source": "hsi-official", "at": now.isoformat(),
+                     "status": "PASS" if result["status"] == "PASS" else "FAIL",
+                     "reason": result.get("reason"), "raw": raw})
+    return result
+
+
 def fetch_close_breadth(day, now, attempts):
     """Return only quote-confirmed breadth for a completed Hong Kong session."""
     result = {"status": "UNKNOWN", "index": "HSIDI", "date": day.isoformat()}
@@ -165,8 +195,8 @@ def fetch_close_breadth(day, now, attempts):
     close_at = datetime.combine(day, periods[-1][1], HK)
     scope, source, raw = "hk:hsidi_reports", "hsi-official", None
     try:
-        raw = read(REPORTS_URL).decode()
-        pdf_url = report_url(raw, day)
+        metadata = raw = read(REPORTS_URL).decode()
+        pdf_url = report_url(metadata, day)
         attempts.append({"scope": scope, "source": source, "at": now.isoformat(),
                          "status": "PASS", "reason": None, "raw": raw})
         scope, raw = "hk:hsidi_members", None
@@ -187,5 +217,7 @@ def fetch_close_breadth(day, now, attempts):
         attempts.append({"scope": scope, "source": source, "at": now.isoformat(),
                          "status": "FAIL", "reason": reason, "raw": raw})
         return result | {"reason": reason}
+    comparison = close_comparison(metadata, members, day, now, attempts)
     return result | checked | {"status": "PASS", "constituent_source": pdf_url,
-                               "constituent_sha256": digest, "quote_source": quote_url}
+                               "constituent_sha256": digest, "quote_source": quote_url,
+                               "comparison": comparison}
