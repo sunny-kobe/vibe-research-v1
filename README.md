@@ -19,6 +19,15 @@ export VIBE_RESEARCH_HOME="$PWD/Vibe-Research"
 export VIBE_RESEARCH_PYTHON="$PWD/.venv/bin/python"
 ```
 
+运行完整上游研究或使用包含 BaoStock、AKShare 的审计端点时，将上游取数依赖安装到独立环境。
+
+```sh
+python3.12 -m venv work/upstream-python
+work/upstream-python/bin/python -m pip install -r "$VIBE_RESEARCH_HOME/.agents/skills/data-access/scripts/requirements.txt"
+```
+
+启动上游 API 时将 `VRA_PYTHON` 指向该环境的 Python 绝对路径。运行个人审计时用 `VIBE_RESEARCH_PYTHON` 指定同一解释器。个人审计按上游注册表决定调用脚本，交易日历和历史 PE 使用各自的独立脚本。
+
 ## 启停与核验
 
 从仓库根目录运行。`./scripts/vibe` 优先使用 `VIBE_RESEARCH_PYTHON`，其次使用项目 `.venv`、`python3.12` 或 `python3`，因此不依赖系统 `python` 别名或固定安装路径。首次使用可以执行 `probe`，交易时段走实时核验，收盘后取得报价并确认当日日 K。

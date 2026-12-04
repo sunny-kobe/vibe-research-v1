@@ -23,6 +23,7 @@ def run_quality(run_root: Path) -> dict:
         ("tx_quote", "sz159915", {}), ("tx_quote", "sz159819", {}),
         ("tx_quote", "sh512480", {}), ("tx_quote", "sh563360", {}),
         ("tx_quote", "sh515880", {}), ("tx_quote", "sh601899", {}),
+        ("fetch_trade_calendar", "601899", {}), ("fetch_pe_history", "601899", {}),
         ("global_quote_ref", "VOO", {}), ("global_quote_ref", "QQQM", {}),
         ("global_quote_ref", "NVDA", {}), ("global_quote_ref", "GOOGL", {}),
         ("sec_filings", "NVDA", {"limit": 20}),

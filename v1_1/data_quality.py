@@ -1,6 +1,6 @@
 """统一金融数据质量对象与端点验证。
 
-取数仍由 Vibe-Research 原版注册表和 fetch_endpoint.py 执行。这里负责把
+取数由 Vibe-Research 原版注册表和对应脚本执行。这里负责把
 端点信封转换成可审计对象，并对时间、数值和缺口做最小校验。
 """
 
@@ -283,6 +283,21 @@ def envelope_records(envelope: dict[str, Any], endpoint: str) -> list[QualityRec
     return out
 
 
+def fetch_command(endpoint: str, symbol: str, args: dict[str, Any], out_root: Path, timeout: int) -> list[str]:
+    registry = json.loads((PRODUCT_ROOT / "datasources" / "registry.json").read_bytes())
+    definition = next((entry for entry in registry["endpoints"] if entry["id"] == endpoint), {})
+    if definition.get("module") == "legacy" and definition.get("enabled", True):
+        filename = definition["function"]
+        if Path(filename).name != filename or not filename.endswith(".py"):
+            raise ValueError("INVALID_LEGACY_SCRIPT")
+        if args:
+            raise ValueError("LEGACY_ENDPOINT_ARGS_UNSUPPORTED")
+        return [str(PYTHON), str(FETCH_SCRIPT.with_name(filename)), "--symbol", symbol,
+                "--out-dir", str(out_root)]
+    return [str(PYTHON), str(FETCH_SCRIPT), "--endpoint", endpoint, "--symbol", symbol,
+            "--args", json.dumps(args, ensure_ascii=False), "--out-dir", str(out_root), "--timeout", str(timeout)]
+
+
 def fetch_endpoint(endpoint: str, symbol: str, args: dict[str, Any] | None = None,
                    out_root: Path | None = None, timeout: int = 60) -> dict[str, Any]:
     """调用原版取数器并返回 envelope、raw 路径和质量对象。"""
@@ -290,9 +305,6 @@ def fetch_endpoint(endpoint: str, symbol: str, args: dict[str, Any] | None = Non
     out_root.mkdir(parents=True, exist_ok=True)
     # Each call gets a new directory even when a caller reuses the parent.
     out_root = Path(tempfile.mkdtemp(prefix="request-", dir=out_root))
-    cmd = [str(PYTHON), str(FETCH_SCRIPT), "--endpoint", endpoint, "--symbol", symbol,
-           "--args", json.dumps(args or {}, ensure_ascii=False), "--out-dir", str(out_root),
-           "--timeout", str(timeout)]
     env = os.environ.copy()
     # The upstream UI stores SEC contact in .local/sec-contact.json. Reuse it
     # for the original SEC fetcher without printing or persisting the value in
@@ -307,6 +319,7 @@ def fetch_endpoint(endpoint: str, symbol: str, args: dict[str, Any] | None = Non
             pass
     exit_code = None
     try:
+        cmd = fetch_command(endpoint, symbol, args or {}, out_root, timeout)
         proc = subprocess.run(cmd, cwd=PRODUCT_ROOT, env=env, capture_output=True, text=True, timeout=timeout + 20)
         exit_code = proc.returncode
         envelope_path = out_root / "fetch" / f"{endpoint}.json"
@@ -316,8 +329,9 @@ def fetch_endpoint(endpoint: str, symbol: str, args: dict[str, Any] | None = Non
         if (exit_code, candidate.get("status")) not in {(0, "ok"), (2, "partial"), (3, "failed")}:
             raise ValueError(f"fetch subprocess exited {exit_code}")
         envelope = candidate
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        envelope = {"status": "failed", "symbol": symbol, "errors": [{"error": type(exc).__name__}]}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+        detail = str(exc) if str(exc) in {"INVALID_LEGACY_SCRIPT", "LEGACY_ENDPOINT_ARGS_UNSUPPORTED"} else type(exc).__name__
+        envelope = {"status": "failed", "symbol": symbol, "errors": [{"error": detail}]}
     return {
         "endpoint": endpoint,
         "symbol": symbol,

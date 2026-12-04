@@ -197,6 +197,24 @@ def test_failed_request_cannot_read_previous_cache(tmp_path):
     assert read_raw_rows(result) == []
 
 
+@pytest.mark.parametrize("endpoint", ["fetch_trade_calendar", "fetch_pe_history"])
+def test_legacy_endpoint_uses_the_registered_standalone_script(tmp_path, endpoint):
+    output = json.dumps({"status": "ok", "symbol": "601899", "market": "SH", "evidence": []})
+    with patch("v1_1.data_quality.subprocess.run", return_value=CompletedProcess([], 0, output, "")) as runner:
+        result = fetch_endpoint(endpoint, "601899", out_root=tmp_path)
+        cmd = runner.call_args.args[0]
+    assert result["envelope"]["status"] == "ok"
+    assert Path(cmd[1]).name == f"{endpoint}.py"
+    assert cmd[2:] == ["--symbol", "601899", "--out-dir", result["out_dir"]]
+
+
+def test_legacy_arguments_fail_before_running_a_script(tmp_path):
+    with patch("v1_1.data_quality.subprocess.run") as runner:
+        result = fetch_endpoint("fetch_pe_history", "601899", {"years": 2}, out_root=tmp_path)
+    assert result["envelope"]["errors"] == [{"error": "LEGACY_ENDPOINT_ARGS_UNSUPPORTED"}]
+    runner.assert_not_called()
+
+
 def quote(at, price=10.06):
     return Quote("sz159915", at, at.isoformat(), price, 10, 8e7, 1, price - .001, price, 1000, 1000, 12, 8)
 
