@@ -17,7 +17,8 @@ from .research_snapshot import DIGEST, decision_reference
 from .risk_policy import evaluate_policy, review_drawdown
 from .state import encode
 from .strategy import DEFAULT_CONFIG, funding, load_config
-from .valuation_archive import replay_valuation, valuation_reference
+from .valuation import benchmark_path, modeled_case
+from .valuation_archive import canonical_json, replay_valuation, valuation_reference
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTIONS = {"BUY", "HOLD", "REDUCE", "SELL", "WAIT", "UNABLE_TO_JUDGE"}
@@ -34,9 +35,34 @@ def proposal_fields(proposal):
     return symbol, track, units, fill, fee
 
 
-def build_review(checkpoint, policy_path, proposal, *, disclosures=None, config_path=DEFAULT_CONFIG, history=None, now=None):
+def entry_valuation(path, research, symbol, proposal, now):
+    reference, report = replay_valuation(path, research, include_report=True)
+    if reference["symbol"] != symbol or reference["currency"] != "CNY":
+        raise ValueError("REVIEW_VALUATION_SUBJECT_OR_CURRENCY_MISMATCH")
+    if timestamp(reference["archived_at"]) > now:
+        raise ValueError("VALUATION_SNAPSHOT_AFTER_REVIEW")
+    plan = report["assumptions"]
+    market_day = date.fromisoformat(report["observed"]["quote_evidence"]["period"])
+    if (now.astimezone(CN).date() - market_day).days > plan["max_quote_age_days"]:
+        raise ValueError("REVIEW_VALUATION_PRICE_STALE")
+    units, fill, fee = (amount(proposal[key]) for key in ("units", "fill_price_cny", "fee_cny"))
+    if units <= 0 or fill <= 0 or fee < 0:
+        raise ValueError("INVALID_PROPOSED_QUANTITY_PRICE_OR_FEE")
+    entry_price = fill + fee / units
+    eps = amount(report["model"]["normalized_eps"])
+    fcfe = amount(plan["fcfe_per_share"]["value"]) if "fcfe_per_share" in plan else None
+    benchmark = benchmark_path(plan["benchmark"], reference["currency"])
+    cases = {name: modeled_case(case, eps, entry_price, fcfe, benchmark)
+             for name, case in plan["scenarios"].items()}
+    return {"reference": reference, "entry_price_per_share": entry_price, "scenarios": cases}
+
+
+def build_review(checkpoint, policy_path, proposal, *, disclosures=None, config_path=DEFAULT_CONFIG,
+                 history=None, valuation_snapshot=None, research_snapshot=None, now=None):
     now = now or datetime.now(timezone.utc)
     symbol, track, units, fill, fee = proposal_fields(proposal)
+    if (valuation_snapshot is None) != (research_snapshot is None):
+        raise ValueError("REVIEW_VALUATION_AND_RESEARCH_REQUIRED")
     cfg = load_config(config_path)
     window = timedelta(seconds=cfg["engineering_assumptions"]["ledger_max_age_seconds"])
     root = checkpoint.parent
@@ -116,7 +142,7 @@ def build_review(checkpoint, policy_path, proposal, *, disclosures=None, config_
         status = "BLOCKED"
     elif cash_status == "PASS" and after["status"] == "PASS" and tactical is None:
         status = "REVIEW_READY"
-    return {"version": 1, "execution": "HYPOTHETICAL", "status": status, "symbol": symbol, "track": track,
+    review = {"version": 1, "execution": "HYPOTHETICAL", "status": status, "symbol": symbol, "track": track,
             "generated_at": now.isoformat(), "evidence": evidence | {
                 "risk_policy_sha256": sha256(policy_raw).hexdigest(),
                 "strategy_config_sha256": sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest(),
@@ -131,6 +157,10 @@ def build_review(checkpoint, policy_path, proposal, *, disclosures=None, config_
                        "drawdown_evidence": drawdown_evidence},
             "exposure": {"before": before_exposure, "after": after_exposure, "evidence": disclosure_evidence},
             "tactical": tactical}
+    if valuation_snapshot is not None:
+        review["entry_valuation"] = entry_valuation(valuation_snapshot, research_snapshot, symbol,
+                                                     review["proposal"], now)
+    return review
 
 
 def record_decision(review_path, note, archive, *, previous=None, retrospective=None, research_snapshots=(),
@@ -201,8 +231,12 @@ def record_decision(review_path, note, archive, *, previous=None, retrospective=
                        if ref["sha256"] == valuation["research_sha256"]), None)
         if source is None:
             raise ValueError("VALUATION_SOURCE_RESEARCH_NOT_LINKED")
-        if replay_valuation(valuation_snapshot, source) != valuation:
-            raise ValueError("VALUATION_REFERENCE_CHANGED")
+    if "entry_valuation" in review:
+        if valuation is None or valuation != review["entry_valuation"]["reference"]:
+            raise ValueError("REVIEW_VALUATION_REFERENCE_MISMATCH")
+        verify_entry_valuation(review, valuation_snapshot, source, now)
+    elif valuation is not None and replay_valuation(valuation_snapshot, source) != valuation:
+        raise ValueError("VALUATION_REFERENCE_CHANGED")
     location = archive / f"{decision_id}-{revision:06d}.json"
     record = {"version": 1, "decision_id": decision_id, "revision": revision, "previous_sha256": parent,
               "symbol": symbol, "track": track, "recorded_at": now.isoformat(), "review_sha256": sha256(raw).hexdigest(),
@@ -222,6 +256,15 @@ def record_decision(review_path, note, archive, *, previous=None, retrospective=
         finally:
             pending.unlink(missing_ok=True)
     return location
+
+
+def verify_entry_valuation(review, valuation_path, research_path, recorded_at):
+    generated_at = timestamp(review["generated_at"])
+    if generated_at > recorded_at:
+        raise ValueError("VALUATION_REVIEW_AFTER_DECISION")
+    expected = entry_valuation(valuation_path, research_path, review["symbol"], review["proposal"], generated_at)
+    if canonical_json(expected) != canonical_json(review["entry_valuation"]):
+        raise ValueError("REVIEW_ENTRY_VALUATION_MISMATCH")
 
 
 def verify_revisions(latest, *, research_archive=None, valuation_archive=None):
@@ -262,6 +305,9 @@ def verify_revisions(latest, *, research_archive=None, valuation_archive=None):
                 if match != ref:
                     raise ValueError("DECISION_RESEARCH_REFERENCE_MISMATCH")
                 research_count += 1
+        entry = current.get("review", {}).get("entry_valuation")
+        if entry is not None and entry["reference"] != current.get("valuation"):
+            raise ValueError("REVIEW_VALUATION_REFERENCE_MISMATCH")
         if valuation_archive is not None and "valuation" in current:
             valuation = current["valuation"]
             digest = valuation["sha256"]
@@ -273,7 +319,9 @@ def verify_revisions(latest, *, research_archive=None, valuation_archive=None):
             if valuation_reference(path, current["symbol"], timestamp(current["recorded_at"])) != valuation:
                 raise ValueError("DECISION_VALUATION_REFERENCE_MISMATCH")
             source = research_archive / f"{valuation['research_sha256']}.json"
-            if replay_valuation(path, source) != valuation:
+            if entry is not None:
+                verify_entry_valuation(current["review"], path, source, timestamp(current["recorded_at"]))
+            elif replay_valuation(path, source) != valuation:
                 raise ValueError("DECISION_VALUATION_REFERENCE_MISMATCH")
             valuation_count += 1
         previous_digest = current["previous_sha256"]
@@ -305,6 +353,8 @@ def main():
     preview.add_argument("--disclosures", type=Path)
     preview.add_argument("--performance-history", type=Path)
     preview.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    preview.add_argument("--valuation-snapshot", type=Path)
+    preview.add_argument("--research-snapshot", type=Path)
 
     save = commands.add_parser("record")
     save.add_argument("decision", type=Path)
@@ -324,7 +374,8 @@ def main():
         if args.command == "preview":
             proposal = json.loads(args.proposal.read_bytes(), object_pairs_hook=unique_object)
             print(encode(build_review(args.checkpoint, args.risk_policy, proposal, disclosures=args.disclosures,
-                                      config_path=args.config, history=args.performance_history)))
+                                      config_path=args.config, history=args.performance_history,
+                                      valuation_snapshot=args.valuation_snapshot, research_snapshot=args.research_snapshot)))
         elif args.command == "record":
             note = json.loads(args.decision.read_bytes(), object_pairs_hook=unique_object)
             record = record_decision(args.review, note, args.archive, previous=args.previous,

@@ -128,3 +128,55 @@ def test_boolean_cannot_replace_zero_in_saved_assumptions(tmp_path, inputs):
     forged.write_bytes(raw)
     with pytest.raises(ValueError, match="VALUATION_ARCHIVED_ASSUMPTIONS_MISMATCH"):
         replay_valuation(forged, research)
+
+
+def test_decision_preview_reprices_entry_and_requires_identical_archives(tmp_path, inputs):
+    from decimal import Decimal
+
+    from v1_2.decision import build_review
+    from v1_2.research_snapshot import build_snapshot
+    from v1_2.tests.test_decision import build_inputs
+
+    snapshot, plan = inputs
+    symbol = "601899"
+    run = snapshot["manifest"] | {"symbol": symbol, "market": "CN"}
+    for row in snapshot["evidence"]["items"]:
+        row.update(symbol=symbol, market="CN", currency="CNY", unit="元/股")
+    cn_snapshot = build_snapshot(run, snapshot["report"], snapshot["evidence"], captured_at=CUTOFF)
+    research = write_snapshot(cn_snapshot, tmp_path / "research")
+    plan.update(symbol=symbol, benchmark=plan["benchmark"] | {"currency": "CNY"})
+    valuation = capture_valuation(write(tmp_path / "plan.json", plan), research,
+                                  tmp_path / "valuation", now=ARCHIVED)
+    build_inputs(tmp_path, DECIDED.isoformat(), symbol)
+    proposal = {"symbol": symbol, "track": "strategic", "units": 100, "fill_price_cny": 90, "fee_cny": 100}
+    args = (tmp_path / "point.json", tmp_path / "policy.json", proposal)
+    with pytest.raises(ValueError, match="REVIEW_VALUATION_AND_RESEARCH_REQUIRED"):
+        build_review(*args, valuation_snapshot=valuation, now=DECIDED)
+    review = build_review(*args, valuation_snapshot=valuation, research_snapshot=research, now=DECIDED)
+    entry = review["entry_valuation"]
+    assert entry["entry_price_per_share"] == Decimal(91)
+    assert review["cash"]["trade_debit_cny"] == Decimal(9100)
+    base = entry["scenarios"]["base"]
+    assert base["pe_margin_of_safety"] == 1 - Decimal(91) / Decimal(96)
+    assert base["return_paths"]["5"]["irr"] < .1
+    assert base["return_paths"]["5"]["irr_minus_benchmark"] == (
+        Decimal(str(base["return_paths"]["5"]["irr"])) - base["return_paths"]["5"]["benchmark_annualized"]
+    )
+
+    review_file = tmp_path / "review.json"
+    review_file.write_text(json.dumps(review, default=str))
+    decisions = tmp_path / "decisions"
+    with pytest.raises(ValueError, match="REVIEW_VALUATION_REFERENCE_MISMATCH"):
+        record_decision(review_file, note(), decisions, now=DECIDED)
+    record = record_decision(review_file, note(), decisions, research_snapshots=[research],
+                             valuation_snapshot=valuation, now=DECIDED)
+    assert verify_revisions(record, research_archive=research.parent,
+                            valuation_archive=valuation.parent)["valuation_snapshots_verified"] == 1
+    review["entry_valuation"]["entry_price_per_share"] = 90
+    review_file.write_text(json.dumps(review, default=str))
+    with pytest.raises(ValueError, match="REVIEW_ENTRY_VALUATION_MISMATCH"):
+        record_decision(review_file, note(), decisions, research_snapshots=[research],
+                        valuation_snapshot=valuation, now=DECIDED)
+    with pytest.raises(ValueError, match="REVIEW_VALUATION_PRICE_STALE"):
+        build_review(*args, valuation_snapshot=valuation, research_snapshot=research,
+                     now=DECIDED + timedelta(days=7))

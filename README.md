@@ -541,11 +541,15 @@ python -m v1_2.valuation_archive capture .local/valuation-plan.json --research "
 # 将路径替换为 capture 返回的 snapshot_file。
 valuation_snapshot=".local/valuation/valuation-fingerprint.json"
 python -m v1_2.valuation_archive verify "$valuation_snapshot" --research-archive .local/research
+umask 077
+python -m v1_2.decision preview .local/proposal.json --checkpoint .local/history/point.json --risk-policy .local/risk-policy.json --research-snapshot "$snapshot" --valuation-snapshot "$valuation_snapshot" > .local/review.json
 python -m v1_2.decision record .local/manual-decision.json --review .local/review.json --research-snapshot "$snapshot" --valuation-snapshot "$valuation_snapshot"
 # 将路径替换为 record 返回的 revision_file。
 revision=".local/decisions/decision-revision.json"
 python -m v1_2.decision verify "$revision" --research-archive .local/research --valuation-archive .local/valuation
 ```
+
+买入预览同时指定两份快照后，会以假设成交价加每股费用重算三情景安全边际、回报率和相对 VOO／QQQM 的差值，并保留资金和风险政策的审核结果。保存这份预览时传入同一估值和研究快照。归档及回读核对计算结果与记录。
 
 如需带上发行人财报，将估值时用的 `--reported-financials` 同样传给 `capture`。决定绑定要求标的匹配、已归档于决定之前，并在该版本显式引用原研究快照。绑定和回读校验都会用原始输入重算，保留原来的审核状态。新版假设可以重新归档，旧版不会被替换。当前代码无法复现的模型版本会显式报错，原归档仍可留存。
 

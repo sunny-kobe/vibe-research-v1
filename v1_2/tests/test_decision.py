@@ -21,7 +21,7 @@ def dump(root, name, value):
     return sha256(path.read_bytes()).hexdigest()
 
 
-def build_inputs(tmp_path, at):
+def build_inputs(tmp_path, at, symbol="159915"):
     ref = {"as_of": at, "source_ref": "synthetic"}
     day = datetime.fromisoformat(at).astimezone(CN).date().isoformat()
     view_hash = dump(tmp_path, "view.json", {"today": day, "method": "average", "issues": [],
@@ -33,7 +33,7 @@ def build_inputs(tmp_path, at):
             "bank": {**ref, "long_only": True, "positions": {},
                      "cash": {"CNY": {"total": 15100, "available": 15100}}},
         },
-        "marks": {"159915": {**ref, "currency": "CNY", "price": "5"}},
+        "marks": {symbol: {**ref, "currency": "CNY", "price": "5"}},
         "fx_cny_per_unit": {},
     })
     dump(tmp_path, "ledger.json", {

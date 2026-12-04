@@ -91,7 +91,7 @@ def read_valuation(path):
     return stored, summary
 
 
-def replay_valuation(path, research):
+def replay_valuation(path, research, *, include_report=False):
     stored, meta = read_valuation(path)
     snapshot, provenance = read_snapshot(research)
     expected_report = stored["report"]
@@ -107,7 +107,7 @@ def replay_valuation(path, research):
     )
     if canonical_json(replayed) != canonical_json(expected_report):
         raise ValueError("VALUATION_REPLAY_MISMATCH")
-    return meta
+    return (meta, replayed) if include_report else meta
 
 
 def valuation_reference(path, symbol, recorded_at):
