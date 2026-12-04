@@ -19,11 +19,78 @@ fi
 
 if [ "$#" -eq 0 ]; then
   echo "Usage: ./scripts/vibe <alias|python-module> [args...]" >&2
-  echo "Aliases: monitor, dashboard, audit, replay, test" >&2
+  echo "Aliases: start, stop, health, monitor, dashboard, audit, replay, test" >&2
   exit 2
 fi
 
 case "$1" in
+  start)
+    shift
+    PID_FILE="${VIBE_MONITOR_PID_FILE:-$ROOT_DIR/work/v1_2/monitor.pid}"
+    LOG_FILE="${VIBE_MONITOR_LOG_FILE:-$ROOT_DIR/work/v1_2/monitor.log}"
+    mkdir -p "$(dirname "$PID_FILE")" "$(dirname "$LOG_FILE")"
+    if [ -f "$PID_FILE" ]; then
+      PID=$(cat "$PID_FILE")
+      COMMAND=$(ps -p "$PID" -o command= 2>/dev/null || true)
+      case "$COMMAND" in
+        *"v1_2.monitor run"*)
+          echo "monitor already running with pid $PID"
+          exit 0
+          ;;
+      esac
+      rm -f "$PID_FILE"
+    fi
+    nohup "$0" monitor run "$@" </dev/null >>"$LOG_FILE" 2>&1 &
+    PID=$!
+    echo "$PID" >"$PID_FILE"
+    sleep 1
+    COMMAND=$(ps -p "$PID" -o command= 2>/dev/null || true)
+    case "$COMMAND" in
+      *"v1_2.monitor run"*)
+        echo "monitor started with pid $PID"
+        ;;
+      *)
+        rm -f "$PID_FILE"
+        echo "monitor failed to start. See $LOG_FILE" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  stop)
+    shift
+    PID_FILE="${VIBE_MONITOR_PID_FILE:-$ROOT_DIR/work/v1_2/monitor.pid}"
+    if [ ! -f "$PID_FILE" ]; then
+      echo "monitor is not running"
+      exit 0
+    fi
+    PID=$(cat "$PID_FILE")
+    COMMAND=$(ps -p "$PID" -o command= 2>/dev/null || true)
+    case "$COMMAND" in
+      *"v1_2.monitor run"*)
+        kill -TERM "$PID"
+        ;;
+      *)
+        rm -f "$PID_FILE"
+        echo "stale monitor pid file removed"
+        exit 0
+        ;;
+    esac
+    COUNT=0
+    while kill -0 "$PID" 2>/dev/null; do
+      COUNT=$((COUNT + 1))
+      if [ "$COUNT" -ge 15 ]; then
+        echo "monitor did not stop within 15 seconds" >&2
+        exit 1
+      fi
+      sleep 1
+    done
+    rm -f "$PID_FILE"
+    echo "monitor stopped"
+    ;;
+  health)
+    shift
+    exec "$PYTHON" -m v1_2.monitor health "$@"
+    ;;
   monitor)
     shift
     exec "$PYTHON" -m v1_2.monitor "$@"

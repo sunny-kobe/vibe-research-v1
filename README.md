@@ -26,13 +26,12 @@ export VIBE_RESEARCH_PYTHON="$PWD/.venv/bin/python"
 ```sh
 ./scripts/vibe monitor probe
 mkdir -p work/v1_2
-nohup ./scripts/vibe monitor run </dev/null >>work/v1_2/monitor.log 2>&1 &
-echo $! >work/v1_2/monitor.pid
-./scripts/vibe monitor health
+./scripts/vibe start
+./scripts/vibe health
 tail -f work/v1_2/monitor.log
 ```
 
-停止时先用 `ps -p "$(cat work/v1_2/monitor.pid)" -o pid=,command=` 确认相应进程属于本项目，再执行 `kill -TERM "$(cat work/v1_2/monitor.pid)"`。SQLite 进程锁避免重复监控。健康检查返回当前心跳年龄、市场状态和最后有效行情时间。数据及日志位于本地 `work/v1_2/`。
+停止时运行 `./scripts/vibe stop`。脚本会核对 PID 对应命令属于本项目后再发送 SIGTERM，SQLite 进程锁仍避免重复监控。健康检查返回当前心跳年龄、市场状态和最后有效行情时间。数据及日志位于本地 `work/v1_2/`。
 
 盘中每轮重新获取报价，并在策略评估前复查新鲜度。已验证的完整 5 分钟窗口只可在同一标的、同一截止时间复用，复用记录标为 `REUSED`，策略证据的 `bar_round_id` 指向首次取到该窗口的运行。切换到新的截止点或进程重启后重新取数。新窗口取数失败时，策略保持 UNKNOWN。
 

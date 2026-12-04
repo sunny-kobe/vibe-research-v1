@@ -52,6 +52,12 @@
 - 新增 Dashboard API 回归和实际本地进程 HTTP 核验。完整个人回归为 **138 passed、4 skipped**。真实本地进程返回现有报告的 `STALE` 状态和 7 个标的信号摘要，符合过期报告不伪装健康的规则。CI 需要在提交后复核。
 - 该接口仍不等同于已完成 MCP 适配。账户、研究、决策和授权边界尚未作为独立只读资源开放，继续保留在 M14 的 PARTIAL 状态。
 
+### 2026-12-05 本地 Worker 启停迭代
+
+- `scripts/vibe` 增加 `start`、`stop` 和 `health`。启动入口使用项目自己的 Python 选择逻辑，默认日志和 PID 位于忽略目录 `work/v1_2/`，支持 `VIBE_MONITOR_PID_FILE` 与 `VIBE_MONITOR_LOG_FILE` 覆盖路径。
+- 停止前读取 PID 对应的完整命令并要求包含本项目的 `v1_2.monitor run`，未知或过期 PID 只清理 PID 文件。停止等待最多 15 秒，避免静默留下失控进程。
+- 已通过 shell 语法检查和实际短时启动、健康检查、停止演练。长期自动重启、登录后自动启动和 Linux systemd 仍未验收。
+
 ## 模块、依赖和验收
 
 | ID | 模块 | 当前状态与缺口 | 依赖及完成证据 |
