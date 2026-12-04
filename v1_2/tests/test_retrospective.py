@@ -360,3 +360,41 @@ def test_linked_sale_reconciles_execution_against_reduce_decision(case):
     ledger_view(closing, "25492", {"159915": 180},
                 [held, sale, sale | {"id": "unlinked", "shares": 20, "price": 5, "fee": 6}], "5.5")
     assert run(sold_case)["attribution"]["reason"] == "SALE_POSITION_RECONCILIATION_REQUIRED"
+
+    ledger_view(closing, "25398", {"159915": 200}, [held, sale], "5.5")
+    spec["cost_basis_method"] = "fifo"
+    dump(closing, "execution.json", spec)
+    cli = run_cli([executable, "-m", "v1_2.retrospective", str(decision), str(closing / "execution.json"),
+                   "--opening", str(opening / "point.json"), "--closing", str(closing / "point.json")],
+                  check=True, capture_output=True, text=True, timeout=10)
+    attribution = json.loads(cli.stdout)["attribution"]
+    assert attribution["cost_basis_status"] == "MODELED_UPSTREAM_LEDGER"
+    assert Decimal(attribution["allocated_cost_cny"]) == 510
+    assert Decimal(attribution["realized_pnl_cny"]) == -12
+
+
+
+def test_sale_cost_reuses_upstream_account_book_and_respects_cost_methods():
+    from v1_2.retrospective import account_sale_costs
+
+    def row(ident, account, kind, date, shares, price, fee):
+        return {"id": ident, "account": account, "symbol": "159915", "type": kind, "date": date,
+                "created_at": date, "shares": shares, "price": price, "fee": fee}
+
+    rows = [
+        row("other", "broker2", "opening", "2026-11-27", 1000, "1", None),
+        row("first", "broker", "opening", "2026-11-28", 100, "4", None),
+        row("second", "broker", "buy", "2026-11-29", 200, "5", "10"),
+        row("sold", "broker", "sell", "2026-11-30", 100, "5.05", "7"),
+    ]
+    ledger = {row["id"]: row for row in rows}
+    fills = [{"trade_id": "sold", "executed_at": FILL, "units": 100, "net_proceeds_cny": Decimal(498)}]
+    fifo = account_sale_costs("fifo", fills, ledger, "broker", "159915")
+    average = account_sale_costs("average", fills, ledger, "broker", "159915")
+    assert fifo["allocated_cost_cny"] == 400 and fifo["realized_pnl_cny"] == 98
+    assert average["allocated_cost_cny"] == 470 and average["realized_pnl_cny"] == 28
+    assert fifo["cost_engine_sha256"] == average["cost_engine_sha256"]
+    ledger["second"]["fee"] = None
+    assert account_sale_costs("fifo", fills, ledger, "broker", "159915")["cost_basis_reason"] == (
+        "SALE_COST_HISTORY_INCOMPLETE"
+    )

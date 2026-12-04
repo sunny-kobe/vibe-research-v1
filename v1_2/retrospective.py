@@ -2,12 +2,14 @@
 import argparse
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, DecimalException
+from decimal import Decimal, DecimalException, ROUND_HALF_UP
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import subprocess
 
+from v1_1.runtime import PRODUCT_ROOT
 from .accounts import AccountEvidenceError, amount, read_checkpoint, timestamp, unique_object
 from .calendar import CN
 from .decision import read_verified_revision
@@ -192,6 +194,57 @@ def exit_attribution(fills, exits, trades, opening, ending, account, symbol, deb
             "fees_cny": fees, "fundamental_or_valuation_attribution": "UNKNOWN"} | mark_details
 
 
+def account_sale_costs(method, fills, ledger, account, symbol):
+    if method not in {"fifo", "average"}:
+        raise ValueError("INVALID_SALE_COST_METHOD")
+    trades = [dict(row) for row in ledger.values() if row["account"] == account and row["symbol"] == symbol]
+    numeric = {
+        "opening": ("shares", "price"), "buy": ("shares", "price", "fee"), "sell": ("shares", "price", "fee"),
+        "split": ("ratio",), "dividend": ("amount",),
+    }
+    try:
+        for row in trades:
+            for field in numeric[row["type"]]:
+                if row.get(field) is None:
+                    raise ValueError("SALE_COST_HISTORY_INCOMPLETE")
+                row[field] = float(amount(row[field]))
+        engine = PRODUCT_ROOT / "orchestrator" / "src" / "finance" / "holdings.ts"
+        if not engine.is_file():
+            raise ValueError("UPSTREAM_COST_ENGINE_UNAVAILABLE")
+        engine_hash = sha256(engine.read_bytes()).hexdigest()
+        command = ["node", "--experimental-strip-types", str(Path(__file__).with_name("replay_account_costs.mjs")),
+                   str(engine)]
+        completed = subprocess.run(command, input=encode({"method": method, "trades": trades}),
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10, check=True)
+        if sha256(engine.read_bytes()).hexdigest() != engine_hash:
+            raise ValueError("UPSTREAM_COST_ENGINE_CHANGED")
+        replay = json.loads(completed.stdout, object_pairs_hook=unique_object)
+        if replay.get("method") != method or replay["issues"]:
+            raise ValueError("UPSTREAM_COST_REPLAY_UNRECONCILED")
+        realized = {row["trade_id"]: row for row in replay["realized"]}
+        breakdown = []
+        for sale in fills:
+            item = realized[sale["trade_id"]]
+            proceeds = sale["net_proceeds_cny"]
+            cost = amount(item["cost"]).quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
+            if (item["symbol"] != symbol or item["date"] != timestamp(sale["executed_at"]).astimezone(CN).date().isoformat()
+                    or amount(item["shares"]) != sale["units"]
+                    or abs(amount(item["proceeds"]) - proceeds) > Decimal(".005")
+                    or abs(amount(item["pnl"]) - (proceeds - cost)) > Decimal(".00500001")):
+                raise ValueError("UPSTREAM_SALE_COST_MISMATCH")
+            breakdown.append({"trade_id": sale["trade_id"], "cost_cny": cost, "realized_pnl_cny": proceeds - cost})
+    except (OSError, subprocess.SubprocessError, KeyError, AttributeError, TypeError, ValueError, DecimalException) as exc:
+        reason = str(exc)
+        return {"cost_basis_status": "UNKNOWN",
+                "cost_basis_reason": reason if re.fullmatch(r"[A-Z][A-Z0-9_]{2,80}", reason)
+                else "UPSTREAM_COST_ENGINE_UNAVAILABLE"}
+    return {"cost_basis_status": "MODELED_UPSTREAM_LEDGER", "cost_method": method,
+            "cost_engine_sha256": engine_hash,
+            "allocated_cost_cny": sum(row["cost_cny"] for row in breakdown),
+            "realized_pnl_cny": sum(row["realized_pnl_cny"] for row in breakdown),
+            "sale_costs": breakdown}
+
+
 def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAULT_CONFIG, benchmark=None,
                      decision_archive=None, now=None):
     now = now or datetime.now(timezone.utc)
@@ -271,6 +324,10 @@ def review_execution(decision_path, opening, closing, spec, *, config_path=DEFAU
     if selling:
         reconcile_sale_execution(out, review, fills, scope_trades, old, ending, account, symbol,
                                  units, gross, fees, plan_units, planned_fill, mark_at_decision)
+        method = spec.get("cost_basis_method")
+        if method is not None and out["attribution"]["status"] == "SALE_EXECUTION_RECONCILED":
+            costs = account_sale_costs(method, fills, closing_trades, account, symbol)
+            out["attribution"].update(costs)
         return out
 
     flags = []
