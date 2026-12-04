@@ -1,7 +1,7 @@
 """Serve the dashboard and read-only monitor summaries on loopback."""
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -9,8 +9,10 @@ import re
 import sqlite3
 from urllib.parse import urlsplit
 
+from .accounts import AccountEvidenceError, read_checkpoint, unique_object
 from .market_overview import market_overview
 from .monitor import health_snapshot
+from .state import encode
 
 ROOT = Path(__file__).resolve().parents[1]
 AUDIT_PATH = re.compile(r"/outputs/v1_1/runs/[A-Za-z0-9_-]+/(?:summary\.json|"
@@ -30,6 +32,27 @@ def read_json(path):
 def monitor_report(root):
     value = read_json(root / "outputs" / "v1_2" / "latest.json")
     return value if isinstance(value, dict) else {}
+
+
+def portfolio_summary(path, now):
+    if path is None:
+        return {"status": "NOT_CONFIGURED"}
+    try:
+        point = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+        at, scope, values, _ = read_checkpoint(point, path.parent, timedelta(0), now)
+    except AccountEvidenceError as exc:
+        return {"status": "UNRECONCILED", "reason": str(exc)}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return {"status": "UNAVAILABLE"}
+    nav = values["nav_cny"]
+    accounts = []
+    for alias, components in sorted(values["by_account"].items()):
+        accounts.append({"alias": alias, "kind": scope[alias],
+                         "nav_cny": components["cash_cny"] + components["securities_cny"], **components})
+    return {"status": "RECONCILED", "as_of": at.isoformat(), "currency": "CNY",
+            "nav_cny": nav, "cash_cny": values["cash_cny"], "securities_cny": values["securities_cny"],
+            "cash_weight": values["cash_cny"] / nav,
+            "accounts": accounts, "currency_values_cny": values["by_currency"]}
 
 
 def monitor_status(report):
@@ -181,11 +204,12 @@ def api_response(path, root, db_path):
 
 class Dashboard(BaseHTTPRequestHandler):
     def json_response(self, payload, status=200):
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = encode(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
@@ -195,6 +219,17 @@ class Dashboard(BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", "/v1_1/dashboard.html")
             self.end_headers()
+            return
+        if path == "/api/portfolio/summary":
+            port = self.server.server_port
+            hosts = self.headers.get_all("Host", [])
+            allowed = (len(hosts) == 1 and hosts[0] in {f"127.0.0.1:{port}", f"localhost:{port}"}
+                       and self.headers.get("Sec-Fetch-Site", "same-origin") == "same-origin"
+                       and self.headers.get("X-Vibe-Local-View") == "portfolio")
+            if not allowed:
+                self.json_response({"status": "FORBIDDEN"}, 403)
+                return
+            self.json_response(portfolio_summary(self.server.portfolio_checkpoint, datetime.now(timezone.utc)))
             return
         if path in API_PATHS:
             self.json_response(api_response(path, self.server.report_root, self.server.monitor_db))
@@ -219,13 +254,15 @@ class Dashboard(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def server(port, root=ROOT, monitor_db=None):
+def server(port, root=ROOT, monitor_db=None, *, portfolio_checkpoint=None):
     http = ThreadingHTTPServer(("127.0.0.1", port), Dashboard)
     http.report_root = root.resolve()
     http.monitor_db = Path(monitor_db or os.getenv("VIBE_MONITOR_DB", ROOT / "work" / "v1_2" / "monitor.sqlite3")).resolve()
+    http.portfolio_checkpoint = portfolio_checkpoint
     return http
 
 
 if __name__ == "__main__":
-    with server(5932) as http:
+    checkpoint = os.getenv("VIBE_DASHBOARD_ACCOUNT_CHECKPOINT")
+    with server(5932, portfolio_checkpoint=Path(checkpoint).expanduser() if checkpoint else None) as http:
         http.serve_forever()

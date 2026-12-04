@@ -7,6 +7,7 @@ import subprocess
 from sys import executable
 
 from v1_2.calendar import CN
+from v1_2.dashboard import portfolio_summary
 from v1_2.portfolio import export_holdings
 from v1_2.strategy import funding, load_config
 
@@ -61,3 +62,12 @@ def test_accounts_cli_to_funding_on_upstream_api(tmp_path, upstream_api):
     cfg = load_config()
     cfg["mode"] = "enabled"
     assert funding(ledger, "159915", cfg, now, 4000, 150, view, snapshot)["status"] == "PASS"
+    point = tmp_path / "point.json"
+    point.write_text(json.dumps({"at": now.isoformat(), "ledger": ledger.name,
+                                 "holdings_view": view.name, "accounts_snapshot": snapshot.name}))
+    summary = portfolio_summary(point, now)
+    assert summary["status"] == "RECONCILED"
+    assert summary["nav_cny"] == 39000
+    assert [(row["alias"], row["nav_cny"]) for row in summary["accounts"]] == [
+        ("order", 32000), ("savings", 7000)]
+    assert summary["currency_values_cny"] == {"CNY": 25000, "USD": 14000}

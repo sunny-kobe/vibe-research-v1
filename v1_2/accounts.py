@@ -206,8 +206,20 @@ def value_snapshot(path, view_path, view_hash, scope, funding_account, positions
             raise ValueError("invalid derived NAV")
         values = {"available_cny": usable_cny, "cash_cny": cash_cny, "nav_cny": nav_cny, "securities_cny": securities_cny}
         if historical_checkpoint:
+            by_account = {account: {"cash_cny": Decimal(0), "securities_cny": Decimal(0)} for account in scope}
+            by_currency = {}
+            for (account, currency), value in native_cash.items():
+                by_account[account]["cash_cny"] += value * rates.get(currency, 0)
+            for (account, symbol), units in reported_positions.items():
+                price, currency = quotes[symbol]
+                by_account[account]["securities_cny"] += units * price * rates[currency]
+            for currency in sorted(rates):
+                native = cash_by_currency.get(currency, 0) + securities_by_currency.get(currency, 0)
+                if native:
+                    by_currency[currency] = native * rates[currency]
             values.update(
                 native_cash=native_cash, fx_rates=rates, mark_evidence=quote_evidence,
+                by_account=by_account, by_currency=by_currency,
                 marks_cny={symbol: price * rates[currency] for symbol, (price, currency) in quotes.items()
                            if currency in rates},
                 positions_cny={symbol: units * quotes[symbol][0] * rates[quotes[symbol][1]]

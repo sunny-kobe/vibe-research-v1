@@ -22,6 +22,11 @@
     .card-header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
     .card-header button { color: inherit; font: inherit; padding: 4px 10px; border: 1px solid #58636a; border-radius: 6px; background: #252c30; }
     .market-card { margin-bottom: 14px; }
+    .asset-card { margin-bottom: 14px; }
+    .asset-totals { display: flex; flex-wrap: wrap; gap: 14px 30px; margin: 12px 0; }
+    .asset-totals div { min-width: 105px; }
+    .asset-totals dt { color: #aab4ba; font-size: 13px; }
+    .asset-totals dd { margin: 0; font-size: 18px; font-variant-numeric: tabular-nums; }
     .table-scroll { overflow-x: auto; }
     .table-scroll td { white-space: nowrap; }
   </style>
@@ -34,6 +39,7 @@
     <div class="card-header"><h2>市场概况</h2><button type="button" id="refresh-market">刷新行情</button></div>
     <div id="market" aria-live="polite">读取中</div>
   </section>
+  <section class="card asset-card"><h2>个人资产</h2><div id="portfolio">读取中</div></section>
   <section class="card"><h2>实时监控</h2><div id="monitor">读取中</div></section>
   <section class="grid" id="cards"></section>
   <section class="card"><h2>ETF 回测</h2><div id="backtests" class="muted">读取中</div></section>
@@ -84,6 +90,40 @@ async function refreshMarket() {
   } finally {
     button.disabled = false;
   }
+}
+async function renderPortfolio() {
+  const response = await fetch('/api/portfolio/summary', {
+    cache: 'no-store', headers: {'X-Vibe-Local-View': 'portfolio'},
+  });
+  const portfolio = response.ok ? await response.json() : null;
+  if (portfolio?.status !== 'RECONCILED') {
+    const messages = {
+      NOT_CONFIGURED: '尚未配置已确认的账户快照',
+      UNRECONCILED: '账户快照未通过对账',
+    };
+    render('portfolio', messages[portfolio?.status] || '账户快照暂不可用');
+    return;
+  }
+  const money = value => new Intl.NumberFormat('zh-CN', {
+    style: 'currency', currency: 'CNY',
+  }).format(Number(value));
+  const totals = [
+    ['总资产', money(portfolio.nav_cny)],
+    ['现金', money(portfolio.cash_cny)],
+    ['现金占比', pct(Number(portfolio.cash_weight))],
+  ];
+  const accounts = rows(portfolio.accounts).map(account => [
+    account.alias, account.kind === 'broker' ? '券商' : '银行',
+    money(account.nav_cny), money(account.cash_cny), money(account.securities_cny),
+  ]);
+  const currencies = Object.entries(portfolio.currency_values_cny || {}).map(([currency, value]) =>
+    currency + ' ' + pct(Number(value) / Number(portfolio.nav_cny)));
+  render('portfolio', '<dl class="asset-totals">' + totals.map(([label, value]) =>
+    '<div><dt>' + esc(label) + '</dt><dd>' + esc(value) + '</dd></div>').join('') +
+    '</dl><p>对账时点 ' + esc(portfolio.as_of.replace('T', ' ')) +
+    ' · 币种估值占比 ' + esc(currencies.join(' / ')) + '</p>' +
+    '<div class="table-scroll" role="region" aria-label="账户资产" tabindex="0">' +
+    table(['账户', '类型', '总资产', '现金', '证券'], accounts) + '</div>');
 }
 async function research() {
   const pointer = await get('../outputs/v1_1/latest.json');
@@ -173,6 +213,7 @@ research().catch(error => {
 const refreshMonitor = () => monitoring().catch(() => render('monitor', unknown));
 select('refresh-market').addEventListener('click', refreshMarket);
 refreshMarket();
+renderPortfolio().catch(() => render('portfolio', '账户快照暂不可用'));
 refreshMonitor();
 setInterval(refreshMonitor, 45000);
 </script>

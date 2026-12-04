@@ -1,22 +1,26 @@
 """Chromium checks exercise the dashboard HTTP routes and JS together."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from hashlib import sha256
+from http.client import HTTPConnection
 import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 from shutil import copyfile
 from threading import Thread
+from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 import pytest
 from playwright.sync_api import sync_playwright
 
+from v1_2.calendar import CN
 from v1_2.dashboard import ROOT, server
 
 
 @contextmanager
-def browser_page(root):
-    with server(0, root) as http:
+def browser_page(root, *, portfolio_checkpoint=None):
+    with server(0, root, portfolio_checkpoint=portfolio_checkpoint) as http:
         thread = Thread(target=http.serve_forever, daemon=True)
         thread.start()
         try:
@@ -32,6 +36,7 @@ def browser_page(root):
                     assert response.status == 200
                     for section in ("monitor", "cards", "backtests", "shadow", "risk"):
                         page.locator(f"#{section}[data-ready=true]").wait_for()
+                    page.locator("#portfolio[data-ready=true]").wait_for()
                     yield page
                     assert not errors
                 finally:
@@ -88,6 +93,7 @@ def test_dashboard_chromium_and_missing_fields(tmp_path, monkeypatch):
                              "overdue": 2, "upcoming": 3, "invalid": 1},
     })
     with browser_page(tmp_path) as page:
+        assert "尚未配置已确认的账户快照" in page.locator("#portfolio").inner_text()
         market = page.locator("#market[data-ready=true]")
         market.wait_for()
         assert "4000.25" in market.get_by_role("row").filter(has_text="沪深300").inner_text()
@@ -120,6 +126,67 @@ def test_dashboard_chromium_and_missing_fields(tmp_path, monkeypatch):
         assert "99.53%" in page.locator("#risk").inner_text()
         assert "披露重叠下限 55.91% · 持仓日期 2026-08-31 / 2026-09-30" in page.locator("#risk").inner_text()
         assert "UNKNOWN" in page.locator("#risk").inner_text()
+
+
+def test_dashboard_portfolio_requires_local_request_and_shows_reconciled_totals(tmp_path, monkeypatch):
+    monkeypatch.setattr("v1_2.dashboard.market_overview", lambda: {"indices": []})
+    html = tmp_path / "v1_1/dashboard.html"
+    html.parent.mkdir()
+    copyfile(ROOT / "v1_1/dashboard.html", html)
+    # The isolated dashboard expects its regular research and monitor routes.
+    dump(tmp_path / "outputs/v1_1/latest.json", {})
+    dump(tmp_path / "outputs/v1_2/latest.json", {})
+    observed = datetime.now(CN)
+    at, day = observed.isoformat(), observed.date().isoformat()
+    view, snapshot, ledger, point = [tmp_path / f"{name}.json"
+                                    for name in ("view", "snapshot", "ledger", "point")]
+    record = {"as_of": at, "source_ref": "synthetic-private-source"}
+    dump(view, {"today": day, "method": "average", "issues": [], "legacy": [],
+                "holdings": [{"symbol": "VOO", "shares": 2}],
+                "trades": [{"id": "test-trade", "date": day, "created_at": at, "type": "buy",
+                            "symbol": "VOO", "account": "券商样本", "shares": 2}]})
+    dump(snapshot, {"version": 1, "accounts": {
+        "券商样本": {**record, "long_only": True, "positions": {"VOO": 2},
+                 "cash": {"CNY": {"total": 3000, "available": 3000}}},
+        "银行样本": {**record, "long_only": True, "positions": {},
+                 "cash": {"USD": {"total": 100, "available": 100}}},
+    }, "marks": {"VOO": {**record, "price": 400, "currency": "USD"}},
+        "fx_cny_per_unit": {"USD": {**record, "rate": 7}}})
+    confirmed = {"confirmed": True, "confirmed_at": at, "currency": "CNY",
+                 "global_book_complete": True, "leverage": False,
+                 "account_scope": {"券商样本": "broker", "银行样本": "bank"}, "positions": {"VOO": 2},
+                 "upstream_holdings_sha256": sha256(view.read_bytes()).hexdigest(),
+                 "account_snapshot_sha256": sha256(snapshot.read_bytes()).hexdigest()}
+    dump(ledger, confirmed)
+    dump(point, {"at": at, "holdings_view": view.name, "accounts_snapshot": snapshot.name, "ledger": ledger.name})
+    with browser_page(tmp_path, portfolio_checkpoint=point) as page:
+        portfolio = page.locator("#portfolio")
+        assert "9,300.00" in portfolio.inner_text()
+        assert "39.78%" in portfolio.inner_text()
+        assert "USD 67.74%" in portfolio.inner_text()
+        assert "8,600.00" in portfolio.get_by_role("row").filter(has_text="券商样本").inner_text()
+        assert "700.00" in portfolio.get_by_role("row").filter(has_text="银行样本").inner_text()
+        url = "/api/portfolio/summary"
+        port = urlsplit(page.url).port
+        with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+            for headers in ({}, {"Host": f"external.example:{port}", "X-Vibe-Local-View": "portfolio"},
+                            {"Sec-Fetch-Site": "cross-site", "X-Vibe-Local-View": "portfolio"}):
+                client.request("GET", url, headers=headers)
+                response = client.getresponse()
+                assert response.status == 403
+                assert json.loads(response.read()) == {"status": "FORBIDDEN"}
+            client.request("GET", url, headers={"X-Vibe-Local-View": "portfolio"})
+            response = client.getresponse()
+            assert response.status == 200
+            assert response.getheader("Cache-Control") == "no-store"
+            body = response.read().decode()
+            assert "synthetic-private-source" not in body
+            assert str(tmp_path) not in body
+
+        # A changed snapshot can never leave the old totals on a new page load.
+        snapshot.write_bytes(snapshot.read_bytes() + b"\n")
+        page.reload()
+        portfolio.get_by_text("账户快照未通过对账", exact=True).wait_for()
 
 
 def test_read_only_monitor_api(tmp_path):
