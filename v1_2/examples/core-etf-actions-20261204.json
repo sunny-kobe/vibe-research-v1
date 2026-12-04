@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "start": "2026-09-01",
+  "end": "2026-12-04",
+  "funds": {
+    "563360.SH": {
+      "cash_and_units_reviewed": true,
+      "no_unit_changes": true,
+      "sources": [
+        "东方财富基金公告检索",
+        "东方财富历史净值的分红送配标记",
+        "上交所公告关键词查询"
+      ],
+      "source_response_sha256": {
+        "东方财富基金公告检索": [
+          "4b5301841c9f911c712749b0bcc2b06887e189ed126cbcd2ad90fdd41810c3d2",
+          "a8aa738948341bc7db3ca237a80b09b363c716fbe528ffab447002a06a967786"
+        ],
+        "东方财富历史净值的分红送配标记": [
+          "ff1d0580a44ab78482fb8527996464478782c8cec9696ea6347e244c0154e46e",
+          "9d6efebedf4c8fea3744ed332bb0f3586dc069d65a1cd23a8b56f3afe64e359e",
+          "fa5cde9ecc8084f2331317675dcc9954c826110014281442848830c526102c38",
+          "64b14acb204bb4d6e601e979a59075ad1236551a5ec8ad8c28c7a8489e5a4aa8"
+        ],
+        "上交所公告关键词查询": [
+          "7066e373010a51f3e95fcf01ec6d4f66b076caac72aca5cc4ed5c6fa4a4197ce",
+          "7066e373010a51f3e95fcf01ec6d4f66b076caac72aca5cc4ed5c6fa4a4197ce",
+          "7066e373010a51f3e95fcf01ec6d4f66b076caac72aca5cc4ed5c6fa4a4197ce"
+        ]
+      },
+      "events": []
+    },
+    "159915.SZ": {
+      "cash_and_units_reviewed": true,
+      "no_unit_changes": true,
+      "sources": [
+        "东方财富基金公告检索",
+        "东方财富历史净值的分红送配标记"
+      ],
+      "source_response_sha256": {
+        "东方财富基金公告检索": [
+          "7b43ce4bc1e16ab1a7701bdb97c1ddb51ff44066725a5c0eb5c0a95cec3346dc"
+        ],
+        "东方财富历史净值的分红送配标记": [
+          "08aa1cc4a880b9f7a23a5c6e04a26ba7e588c9c6cb580ae388b43eb9ad482ef3",
+          "80ab0d89f432cced9c3d0ca6ec051b4ffa672217b79021de75e5eeb9a9d1ade9",
+          "d7ad87cdc5e9bf66b6bcf3b79a6506885b6c8b0c6dcef3e8d454a04f18734374",
+          "e64ab883ce8d1292f328d4e60dab4a9ffe71253cf635b25aaf318742a8e054a2"
+        ]
+      },
+      "events": []
+    },
+    "520500.SH": {
+      "cash_and_units_reviewed": true,
+      "no_unit_changes": true,
+      "sources": [
+        "东方财富基金公告检索",
+        "东方财富历史净值的分红送配标记",
+        "上交所公告关键词查询"
+      ],
+      "source_response_sha256": {
+        "东方财富基金公告检索": [
+          "0cd1a8b229a1f4a613a7e535bf677f0ea8c266d205c726f6b5f31c99621569ca"
+        ],
+        "东方财富历史净值的分红送配标记": [
+          "b49803af200d3e1c736d0d1bae9c955af53dbac042092468746ae8f5d065d5b8",
+          "972114c5ed1eb16c80d1f4ba4113b74620f92425d8a5dabea468353b5c4954f9",
+          "afced191c171aeefbb712ecd791db495bde063c3e33c023c6db6db68d07db214",
+          "67961e668270dcd49b31d69d1ffc678d533b7561dbcdc740c4cb4d690105e081"
+        ],
+        "上交所公告关键词查询": [
+          "7066e373010a51f3e95fcf01ec6d4f66b076caac72aca5cc4ed5c6fa4a4197ce",
+          "7066e373010a51f3e95fcf01ec6d4f66b076caac72aca5cc4ed5c6fa4a4197ce",
+          "7066e373010a51f3e95fcf01ec6d4f66b076caac72aca5cc4ed5c6fa4a4197ce"
+        ]
+      },
+      "events": []
+    }
+  }
+}

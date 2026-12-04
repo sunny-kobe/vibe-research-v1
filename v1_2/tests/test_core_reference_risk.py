@@ -32,3 +32,28 @@ def test_core_reference_requires_shared_sessions_and_records_provider_fallback(t
     frames["563360.SH"] = frames["563360.SH"].drop(days[5])
     with pytest.raises(ValueError, match="CORE_RISK_INCOMPLETE_SESSION_COVERAGE"):
         run_core_reference(start, end, tmp_path, loader=loader, now=now)
+
+
+def test_core_total_return_uses_unadjusted_ex_date_close_and_reviewed_window(tmp_path):
+    import json
+
+    from v1_1.portfolio_risk import CORE_REFERENCE, reviewed_actions, total_return_series
+
+    start, ex, end = date(2026, 12, 1), date(2026, 12, 2), date(2026, 12, 3)
+    row = {"record_date": str(start), "ex_date": str(ex), "pay_date": str(end),
+           "published_date": str(start), "cash_per_share": .1, "source": "https://example.test/notice"}
+    document = {"version": 1, "start": str(start), "end": str(end), "funds": {
+        symbol: {"cash_and_units_reviewed": True, "no_unit_changes": True, "sources": ["fixture"], "events": [row]}
+        for symbol in CORE_REFERENCE}}
+    path = tmp_path / "actions.json"
+    path.write_text(json.dumps(document))
+    funds, _ = reviewed_actions(path, start, end)
+    indexes = pd.DatetimeIndex([start, ex, end])
+    report = total_return_series(pd.Series([1, .9, .99], index=indexes), funds["563360.SH"])
+    assert list(report) == pytest.approx([1, 1, 1.1])
+    with pytest.raises(ValueError, match="CORE_RISK_ACTION_COVERAGE_UNVERIFIED"):
+        reviewed_actions(path, start, date(2026, 12, 4))
+    document["funds"]["563360.SH"]["no_unit_changes"] = False
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="CORE_RISK_ACTION_COVERAGE_UNVERIFIED"):
+        reviewed_actions(path, start, end)
