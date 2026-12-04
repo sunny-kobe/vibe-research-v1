@@ -78,6 +78,7 @@ def analyze(weights, funds, as_of, max_age_days, sectors=None):
 
     direct, indirect, country = defaultdict(Decimal), defaultdict(Decimal), defaultdict(Decimal)
     allocations = {}
+    known_fund_equity = Decimal(0)
     unclassified_positions = {}
     cash = portfolio.get(CASH, Decimal(0))
     for symbol, weight in portfolio.items():
@@ -96,10 +97,14 @@ def analyze(weights, funds, as_of, max_age_days, sectors=None):
             allocations[symbol] = source_weights
             identified = sum(source_weights.values())
             disclosed = sum(holding.weight for holding in disclosure.holdings)
+            known_stock = max(disclosed, disclosure.stock_weight) if disclosure.stock_weight is not None else disclosed
+            known_fund_equity += weight * known_stock
             fund_status[symbol].update(
                 long_common_or_reviewed_weight=disclosed, identified_weight=identified,
                 unidentified_in_disclosed_weight=disclosed - identified,
                 outside_equity_scope_weight=1 - disclosed,
+                known_stock_weight=known_stock, stock_weight_without_issuer_detail=known_stock - identified,
+                stock_total_pages=disclosure.stock_total_pages,
             )
         elif symbol in fund_status or symbol in KNOWN_FUNDS:
             fund_status.setdefault(symbol, {"status": "DISCLOSURE_MISSING"})
@@ -139,10 +144,7 @@ def analyze(weights, funds, as_of, max_age_days, sectors=None):
             "identified_weights": [sum(x.values()), sum(y.values())],
         })
     identified_weight = sum(r["total_weight"] for r in issuers)
-    disclosed_equity = sum(direct.values()) + sum(
-        portfolio[symbol] * sum(row.weight for row in fund.holdings)
-        for symbol, fund in active.items() if symbol in portfolio
-    )
+    disclosed_equity = max(identified_weight, sum(direct.values()) + known_fund_equity)
     incomplete = (identified_weight + cash < 1 or sum(sector_totals.values()) < identified_weight
                   or sum(country.values()) < identified_weight)
     return {

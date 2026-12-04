@@ -203,3 +203,23 @@ def test_reviewed_cross_listings_combine_issuer_exposure_at_the_valuation_date()
     assessed = evaluate_policy(report, policy)
     assert assessed["checks"][0]["observed"] == beone["total_weight"]
     assert assessed["scenarios"][0]["observed_contribution"] == Decimal("-.1") * beone["total_weight"]
+
+
+def test_quarterly_stock_totals_detect_equity_limit_breach_with_partial_issuer_details():
+    from v1_2.exposure import disclosure_report
+    from v1_2.risk_policy import evaluate_policy
+
+    report = disclosure_report({"159915": ".4", "563360": ".4", "520500": ".2"}, DAY)
+    expected = sum(
+        Decimal(weight) * Decimal(stocks) / Decimal(nav)
+        for weight, stocks, nav in (
+            (".4", "64834416359.16", "65042920483.81"),
+            (".4", "36308602669.94", "36418612725.72"),
+            (".2", "2604280614.39", "2640964254.45"),
+        )
+    )
+    assert abs(report["known_equity_weight"] - expected) < Decimal("1e-25")
+    assert report["identified_equity_weight"] == Decimal(".4347")
+    assert report["funds"]["563360"]["stock_total_pages"] == (3, 8)
+    policy = evaluate_policy(report, {"version": 1, "limits": {"max_equity_weight": ".90"}})
+    assert policy["status"] == "BREACH"

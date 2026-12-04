@@ -38,6 +38,8 @@ class FundHoldings:
     coverage: str
     holdings: tuple[Holding, ...]
     excluded: dict
+    stock_weight: Decimal | None = None
+    stock_total_pages: tuple[int, int] | None = None
 
 
 def parse_nport(symbol, raw):
@@ -122,8 +124,20 @@ def load_reviewed_holdings():
             for row in holdings
         ) or sum(row.weight for row in holdings) > 1:
             raise ValueError("INVALID_REVIEWED_FUND_DISCLOSURE")
+        stock_weight = None
+        stock_pages = None
+        if "stock_total_cny" in record:
+            nav = amount(record["nav_cny"])
+            stocks = amount(record["stock_total_cny"])
+            stock_pages = record["nav_page"], record["stock_total_page"]
+            if not 0 < stocks <= nav or any(type(page) is not int or page < 1 for page in stock_pages):
+                raise ValueError("INVALID_REVIEWED_FUND_STOCK_TOTAL")
+            stock_weight = stocks / nav
+            # The published top-ten weights are rounded to two decimal places.
+            if sum(row.weight for row in holdings) > stock_weight + Decimal(".00005") * len(holdings):
+                raise ValueError("REVIEWED_HOLDINGS_EXCEED_STOCK_TOTAL")
         yield FundHoldings(symbol, as_of, filed, record["source"], record["source_sha256"],
-                           "QUARTERLY_TOP10", holdings, {})
+                           "QUARTERLY_TOP10", holdings, {}, stock_weight, stock_pages)
     yield from load_semiannual_holdings(catalog["cn_semiannual_full"])
 
 
@@ -155,4 +169,4 @@ def load_semiannual_holdings(manifest):
         holdings = tuple(Holding(name, f"{market}:{security}", None, value / nav, market)
                          for security, (name, value) in rows.items())
         yield FundHoldings(symbol, as_of, filed, report["source"], report["source_sha256"],
-                           "SEMIANNUAL_ALL_DISCLOSED_EQUITY", holdings, {})
+                           "SEMIANNUAL_ALL_DISCLOSED_EQUITY", holdings, {}, equity / nav)
