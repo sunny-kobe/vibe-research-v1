@@ -374,6 +374,15 @@ async function renderEtfComparison() {
     render('etf-comparison', 'ETF 披露对比暂不可用');
     return;
   }
+  const dated = funds.filter(fund => fund.close_nav_review);
+  const closeTable = dated.length ? '<h3>收盘折溢价与成交额</h3>' + table(
+    ['基金', '日期', '收盘价／净值（元）', '收盘折溢价', '样本中位数', '样本交易日', '当日成交额（亿元）'],
+    dated.map(fund => {
+      const row = fund.close_nav_review;
+      return [fund.symbol, row.end, row.latest_close_cny + ' / ' + row.latest_nav_cny,
+        percent(row.latest_premium_pct), percent(row.median_premium_pct), row.sample_sessions,
+        (Number(row.turnover_cny) / 1e8).toFixed(2)];
+    })) : '';
   render('etf-comparison', table(['基金', '三个月净值收益', '基准收益', '跟踪差',
     '业绩比较基准', '期末', '管理费年率', '托管费年率', '费率披露期末'], funds.map(fund => [
     fund.symbol + ' ' + fund.name, percent(fund.fund_return_pct), percent(fund.benchmark_return_pct),
@@ -382,7 +391,7 @@ async function renderEtfComparison() {
   ])) + '<details><summary>原始披露</summary><ul>' + funds.map(fund =>
     '<li>' + esc(fund.symbol) + ' · <a href="' + esc(fund.return_source.source) +
     '" target="_blank" rel="noopener noreferrer">收益报告</a> · <a href="' + esc(fund.fee_source.source) +
-    '" target="_blank" rel="noopener noreferrer">费率报告</a></li>').join('') + '</ul></details>');
+    '" target="_blank" rel="noopener noreferrer">费率报告</a></li>').join('') + '</ul></details>' + closeTable);
 }
 async function renderSignalHistory() {
   const response = await fetch('/api/monitor/events', {

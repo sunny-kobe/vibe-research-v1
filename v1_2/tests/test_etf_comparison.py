@@ -14,3 +14,16 @@ def test_etf_comparison_respects_publication_and_keeps_each_disclosure_identity(
     assert "估值汇率" in funds["520500"]["benchmark"]
     assert funds["520500"]["return_source"]["source"].endswith("#page=4")
     assert funds["520500"]["fee_source"]["source"].endswith("#page=30")
+
+
+def test_etf_close_nav_review_uses_same_date_nav_and_reports_only_verified_turnover():
+    before = compare_core_etfs(date(2026, 12, 4))["funds"]
+    assert all(row["close_nav_review"] is None for row in before)
+    funds = {row["symbol"]: row for row in compare_core_etfs(date(2026, 12, 5))["funds"]}
+    row = funds["520500"]["close_nav_review"]
+    assert row["sample_sessions"] == 20
+    assert row["end"] == "2026-12-04"
+    assert row["latest_close_cny"] == Decimal("1.281")
+    assert row["latest_nav_cny"] == Decimal("1.2889")
+    assert row["latest_premium_pct"] == (Decimal("1.281") / Decimal("1.2889") - 1) * 100
+    assert row["turnover_cny"] == Decimal("859830000")
