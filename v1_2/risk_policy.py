@@ -125,6 +125,8 @@ def scenario_result(case, themes, report, valuation_currency, unidentified_equit
     # A specific issuer replaces the general or sector shock. Theme rules
     # contribute issuer shocks, with conflicts surfaced before calculation.
     sector_shocks = {key: fraction(raw, -ONE) for key, raw in case.get("sectors", {}).items()}
+    if any(key.partition(":")[0] in {"CSRC", "BICS"} for key in sector_shocks):
+        raise ValueError("FUND_SECTOR_SHOCK_REQUIRES_ISSUER_MAPPING")
     issuer_shocks = {}
     for name, raw in case.get("themes", {}).items():
         if name not in themes:
@@ -188,8 +190,14 @@ def evaluate_policy(report, policy, *, valuation_currency=None, account_leverage
     for kind in ("sector", "theme"):
         for name, limit in limits.get(f"{kind}_caps", {}).items():
             if kind == "sector":
-                lower = amount(report["sector_weights"].get(name, 0))
-                upper = lower + sector_unknown
+                taxonomy, _, industry = name.partition(":")
+                if taxonomy in {"CSRC", "BICS"} and industry:
+                    scoped = report.get("fund_sector_classifications", {}).get(taxonomy, {})
+                    lower = amount(scoped.get("weights", {}).get(industry, 0))
+                    upper = lower + amount(scoped.get("unclassified_weight", ONE - cash))
+                else:
+                    lower = amount(report["sector_weights"].get(name, 0))
+                    upper = lower + sector_unknown
             else:
                 if name not in themes:
                     raise ValueError("UNKNOWN_RISK_THEME")

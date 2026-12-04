@@ -79,6 +79,7 @@ def analyze(weights, funds, as_of, max_age_days, sectors=None):
     direct, indirect, country = defaultdict(Decimal), defaultdict(Decimal), defaultdict(Decimal)
     allocations = {}
     known_fund_equity = Decimal(0)
+    classified_fund_sectors = defaultdict(lambda: defaultdict(Decimal))
     unclassified_positions = {}
     cash = portfolio.get(CASH, Decimal(0))
     for symbol, weight in portfolio.items():
@@ -99,6 +100,13 @@ def analyze(weights, funds, as_of, max_age_days, sectors=None):
             disclosed = sum(holding.weight for holding in disclosure.holdings)
             known_stock = max(disclosed, disclosure.stock_weight) if disclosure.stock_weight is not None else disclosed
             known_fund_equity += weight * known_stock
+            sector = disclosure.sector_totals
+            if sector is not None:
+                fund_status[symbol]["sector_totals"] = sector
+                if sector["status"] == "RECONCILED":
+                    totals = classified_fund_sectors[sector["taxonomy"]]
+                    for industry, fraction in sector["weights"].items():
+                        totals[industry] += weight * fraction
             fund_status[symbol].update(
                 long_common_or_reviewed_weight=disclosed, identified_weight=identified,
                 unidentified_in_disclosed_weight=disclosed - identified,
@@ -159,6 +167,10 @@ def analyze(weights, funds, as_of, max_age_days, sectors=None):
         "issuer_country_weights": dict(sorted(country.items())),
         "issuer_country_unclassified_weight": 1 - cash - sum(country.values()),
         "sector_weights": dict(sector_totals),
+        "fund_sector_classifications": {
+            taxonomy: {"weights": dict(totals), "unclassified_weight": 1 - cash - sum(totals.values())}
+            for taxonomy, totals in classified_fund_sectors.items()
+        },
         "sector_unclassified_weight": 1 - cash - sum(sector_totals.values()),
     }
 

@@ -40,6 +40,7 @@ class FundHoldings:
     excluded: dict
     stock_weight: Decimal | None = None
     stock_total_pages: tuple[int, int] | None = None
+    sector_totals: dict | None = None
 
 
 def parse_nport(symbol, raw):
@@ -136,8 +137,20 @@ def load_reviewed_holdings():
             # The published top-ten weights are rounded to two decimal places.
             if sum(row.weight for row in holdings) > stock_weight + Decimal(".00005") * len(holdings):
                 raise ValueError("REVIEWED_HOLDINGS_EXCEED_STOCK_TOTAL")
+        sector_totals = None
+        if "sector_totals" in record:
+            sector = record["sector_totals"]
+            values = {key: amount(value) for key, value in sector["values_cny"].items()}
+            if (stock_weight is None or sector["taxonomy"] not in {"CSRC", "BICS"}
+                    or not values or min(values.values()) <= 0
+                    or any(type(page) is not int or page < 1 for page in sector["page_numbers"])):
+                raise ValueError("INVALID_FUND_SECTOR_TOTALS")
+            sector_totals = {"taxonomy": sector["taxonomy"], "page_numbers": sector["page_numbers"],
+                             "status": "RECONCILED" if sum(values.values()) <= stocks else "STOCK_TOTAL_MISMATCH",
+                             "difference_from_stock_total_cny": stocks - sum(values.values()),
+                             "weights": {key: value / nav for key, value in values.items()}}
         yield FundHoldings(symbol, as_of, filed, record["source"], record["source_sha256"],
-                           "QUARTERLY_TOP10", holdings, {}, stock_weight, stock_pages)
+                           "QUARTERLY_TOP10", holdings, {}, stock_weight, stock_pages, sector_totals)
     yield from load_semiannual_holdings(catalog["cn_semiannual_full"])
 
 

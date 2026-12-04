@@ -223,3 +223,22 @@ def test_quarterly_stock_totals_detect_equity_limit_breach_with_partial_issuer_d
     assert report["funds"]["563360"]["stock_total_pages"] == (3, 8)
     policy = evaluate_policy(report, {"version": 1, "limits": {"max_equity_weight": ".90"}})
     assert policy["status"] == "BREACH"
+
+
+def test_fund_sector_caps_keep_taxonomies_separate_and_block_unreconciled_aggregates():
+    from v1_2.exposure import disclosure_report
+    from v1_2.risk_policy import evaluate_policy
+
+    report = disclosure_report({"159915": ".4", "563360": ".4", "520500": ".2"}, DAY)
+    classes = report["fund_sector_classifications"]
+    assert classes["CSRC"]["weights"]["C"] > Decimal(".58")
+    assert Decimal(".197") < classes["BICS"]["weights"]["Health Care"] < Decimal(".198")
+    assert classes["CSRC"]["unclassified_weight"] > Decimal(".20")
+    checks = evaluate_policy(report, {"version": 1, "limits": {"sector_caps": {
+        "CSRC:C": ".5", "BICS:Health Care": ".25", "Information Technology": ".1"
+    }}})["checks"]
+    assert [check["status"] for check in checks] == ["BREACH", "UNKNOWN", "UNKNOWN"]
+
+    mismatch = disclosure_report({"512480": 1}, DAY)
+    assert mismatch["funds"]["512480"]["sector_totals"]["status"] == "STOCK_TOTAL_MISMATCH"
+    assert not mismatch["fund_sector_classifications"]
