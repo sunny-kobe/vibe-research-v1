@@ -6,15 +6,19 @@ from hashlib import sha256
 from math import isfinite
 from pathlib import Path
 import re
+from urllib.parse import urlsplit
 
 from .accounts import amount, timestamp
 from .calendar import CN
+from .issuer_cash_flow import OFFICIAL_HOSTS
 from .research_snapshot import read_object, read_snapshot
 from .state import encode
 
 ONE = Decimal(1)
 ZERO = Decimal(0)
 MODEL_VERSION = "equity-valuation-1"
+CUMULATIVE_MODEL_VERSION = "equity-valuation-2"
+CUMULATIVE_BASIS = "ANNUAL_PLUS_CURRENT_YTD_LESS_PRIOR_YTD"
 DCF_YEARS = 5
 HORIZONS = (3, 5, 10)
 CASES = ("bear", "base", "bull")
@@ -41,10 +45,15 @@ def selected_facts(snapshot, plan, at):
     completed = timestamp(metadata["finished_at"])
     day = at.astimezone(CN).date()
     eps_ids = plan["earnings_evidence_ids"]
-    if not isinstance(eps_ids, list) or len(eps_ids) != 4 or not all(isinstance(value, str) for value in eps_ids) or (
-        len(set(eps_ids)) != 4
-    ):
-        raise ValueError("FOUR_UNIQUE_QUARTERLY_EPS_IDS_REQUIRED")
+    basis = plan.get("earnings_basis", "SUM_OF_FOUR_QUARTERS")
+    if basis not in {"SUM_OF_FOUR_QUARTERS", CUMULATIVE_BASIS}:
+        raise ValueError("UNSUPPORTED_EARNINGS_BASIS")
+    cumulative = basis == CUMULATIVE_BASIS
+    required = 3 if cumulative else 4
+    if (not isinstance(eps_ids, list) or len(eps_ids) != required
+            or not all(isinstance(value, str) for value in eps_ids) or len(set(eps_ids)) != required):
+        raise ValueError("THREE_UNIQUE_CUMULATIVE_EPS_IDS_REQUIRED" if cumulative
+                         else "FOUR_UNIQUE_QUARTERLY_EPS_IDS_REQUIRED")
     if plan.get("share_basis_confirmed") is not True:
         raise ValueError("COMPARABLE_PER_SHARE_BASIS_REQUIRED")
     by_id = {}
@@ -63,12 +72,18 @@ def selected_facts(snapshot, plan, at):
     if currency not in PER_SHARE:
         raise ValueError("VALUATION_EVIDENCE_UNIT_OR_CURRENCY_MISMATCH")
 
+    if cumulative and (metadata["market"] != "CN" or currency != "CNY"):
+        raise ValueError("CUMULATIVE_EPS_REQUIRES_CNY_MAINLAND_EQUITY")
+    markets = {metadata["market"]}
+    if metadata["market"] == "CN" and re.fullmatch(r"[036]\d{5}", metadata["symbol"]):
+        markets.add("SH" if metadata["symbol"].startswith("6") else "SZ")
     for ident, row in by_id.items():
         is_price = ident == plan["price_evidence_id"]
-        if row.get("field") != ("price" if is_price else "eps_basic_quarter"):
+        expected_eps = "eps_basic_cum" if cumulative else "eps_basic_quarter"
+        if row.get("field") != ("price" if is_price else expected_eps):
             raise ValueError("VALUATION_EVIDENCE_FIELD_MISMATCH")
         if row.get("symbol") not in {metadata["symbol"], snapshot["manifest"]["symbol"]} or (
-            row.get("market") != metadata["market"]
+            row.get("market") not in markets
         ):
             raise ValueError("VALUATION_EVIDENCE_SUBJECT_MISMATCH")
         units = PER_SHARE[currency] | PRICE_UNITS[currency] if is_price else PER_SHARE[currency]
@@ -88,6 +103,16 @@ def selected_facts(snapshot, plan, at):
     if amount(price["value"]) <= 0:
         raise ValueError("VALUATION_PRICE_INVALID")
 
+    if cumulative:
+        periods = sorted((date.fromisoformat(by_id[key]["period"]), key) for key in eps_ids)
+        older, annual, latest = (period for period, _ in periods)
+        if ((latest.month, latest.day) not in {(3, 31), (6, 30), (9, 30)}
+                or older != latest.replace(year=latest.year - 1)
+                or annual != date(older.year, 12, 31)
+                or any(period > date.fromisoformat(by_id[key]["as_of"]) for period, key in periods)):
+            raise ValueError("CUMULATIVE_EPS_PERIOD_MISMATCH")
+        return price, [by_id[key] for _, key in periods]
+
     periods = []
     for ident in eps_ids:
         row = by_id[ident]
@@ -99,6 +124,30 @@ def selected_facts(snapshot, plan, at):
     if any(start != prior_end + timedelta(days=1) for (_, prior_end, _), (start, _, _) in zip(periods, periods[1:])):
         raise ValueError("NONCONTIGUOUS_EARNINGS_QUARTERS")
     return price, [row for _, _, row in periods]
+
+
+def cumulative_issuer_sources(financials, earnings, symbol, day):
+    if (not isinstance(financials, dict) or type(financials.get("version")) is not int
+            or financials["version"] != 1 or financials["symbol"] != symbol
+            or financials["currency"] != "CNY" or financials["basis"] != "ISSUER_CUMULATIVE_BASIC_EPS"):
+        raise ValueError("ISSUER_CUMULATIVE_EPS_EVIDENCE_REQUIRED")
+    reports = financials["reports"]
+    periods = {row["period"] for row in earnings}
+    values = {row["period"]: row for row in reports}
+    if len(reports) != len(periods) or values.keys() != periods:
+        raise ValueError("ISSUER_FINANCIAL_PERIOD_MISMATCH")
+    for row in earnings:
+        report = values[row["period"]]
+        published = date.fromisoformat(report["publication_date"])
+        source = urlsplit(report["source"])
+        if (not date.fromisoformat(row["period"]) <= published < day
+                or source.scheme != "https" or source.netloc not in OFFICIAL_HOSTS
+                or not source.path.endswith(".pdf") or not re.fullmatch("[0-9a-f]{64}", report["sha256"])
+                or type(report["pdf_page"]) is not int or report["pdf_page"] < 1):
+            raise ValueError("ISSUER_CUMULATIVE_EPS_PROVENANCE_INVALID")
+        if amount(report["basic_eps_cum"]) != amount(row["value"]):
+            raise ValueError("ISSUER_EPS_TIE_OUT_MISMATCH")
+    return [values[row["period"]] for row in earnings]
 
 
 def reported_cash_flow(financials, earnings, symbol, currency, day):
@@ -228,12 +277,23 @@ def value_company(snapshot, plan, *, financials=None, now=None):
         raise ValueError("VALUATION_CUTOFF_IN_FUTURE")
     price, quarters = selected_facts(snapshot, plan, at)
     quote, currency = amount(price["value"]), price["currency"]
-    ttm = sum(amount(row["value"]) for row in quarters)
+    cumulative = plan.get("earnings_basis") == CUMULATIVE_BASIS
+    if cumulative:
+        sources = cumulative_issuer_sources(financials, quarters, plan["symbol"], at.astimezone(CN).date())
+        previous, annual, current = (amount(row["value"]) for row in quarters)
+        ttm = annual + current - previous
+        observed_earnings = {"ttm_basic_eps_proxy": ttm, "earnings_basis": CUMULATIVE_BASIS,
+                             "issuer_eps_reports": sources, "source_validation": "TRANSCRIBED_EPS_TIED_TO_SNAPSHOT",
+                             "earnings_period_end": quarters[-1]["period"]}
+        historical = {"status": "NOT_PROVIDED"}
+    else:
+        ttm = sum(amount(row["value"]) for row in quarters)
+        observed_earnings = {"ttm_basic_eps": ttm, "earnings_period_end": quarters[-1]["period"].split("..")[1]}
+        historical = reported_cash_flow(financials, quarters, plan["symbol"], currency, at.astimezone(CN).date())
     eps = ttm + require_reason(plan["eps_adjustment"])
     base_fcfe = require_reason(plan["fcfe_per_share"]) if "fcfe_per_share" in plan else None
     if eps <= 0 or (base_fcfe is not None and base_fcfe <= 0):
         raise ValueError("POSITIVE_NORMALIZED_EARNINGS_AND_ASSUMED_FCFE_REQUIRED")
-    historical = reported_cash_flow(financials, quarters, plan["symbol"], currency, at.astimezone(CN).date())
     comparison = benchmark_path(plan["benchmark"], currency)
     cases = {name: modeled_case(plan["scenarios"][name], eps, quote, base_fcfe, comparison) for name in CASES}
     impairment = amount(plan["permanent_earnings_impairment"])
@@ -243,11 +303,11 @@ def value_company(snapshot, plan, *, financials=None, now=None):
     grid_growth = amount(plan["scenarios"]["base"]["fcfe_growth"]) if base_fcfe is not None else ZERO
     multiples = [case["pe_fair_value_per_share"] for case in cases.values()]
     dcfs = [case["dcf"]["value_per_share"] for case in cases.values() if case["dcf"]["value_per_share"] is not None]
-    return {"version": 1, "model_version": MODEL_VERSION, "status": "ASSUMPTION_SCENARIOS",
+    return {"version": 1, "model_version": CUMULATIVE_MODEL_VERSION if cumulative else MODEL_VERSION,
+            "status": "ASSUMPTION_SCENARIOS",
             "symbol": plan["symbol"], "currency": currency, "valuation_at": at.isoformat(),
-            "observed": {"quote": quote, "ttm_basic_eps": ttm, "quote_evidence": price,
-                         "earnings_period_end": quarters[-1]["period"].split("..")[1],
-                         "earnings_evidence": quarters, "issuer_fcf_ttm": historical},
+            "observed": {"quote": quote, "quote_evidence": price, "earnings_evidence": quarters,
+                         "issuer_fcf_ttm": historical} | observed_earnings,
             "assumptions": plan, "model": {
                 "normalized_eps": eps, "pe_on_normalized_eps": quote / eps,
                 "pe_range_per_share": [min(multiples), max(multiples)],

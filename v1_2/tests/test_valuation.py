@@ -98,3 +98,41 @@ def test_irr_includes_shareholder_payout_in_each_year(inputs):
     result = value_company(snapshot, plan, now=CUTOFF)
     returns = result["model"]["scenarios"]["base"]["return_paths"]
     assert all(path["irr"] == pytest.approx(0.0125) for path in returns.values())
+
+
+def test_cumulative_eps_is_a_separate_proxy_with_issuer_and_period_tie_out(inputs):
+    from v1_2.valuation import CUMULATIVE_BASIS
+
+    snapshot, plan = inputs
+    symbol = "601899"
+    snapshot["manifest"].update(symbol=symbol, market="CN")
+    snapshot["metadata"].update(symbol=symbol, market="CN")
+    periods = ("2025-09-30", "2025-12-31", "2026-09-30")
+    values = ("1.425", "1.95", "2.163")
+    for row in snapshot["evidence"]["items"]:
+        row.update(symbol=symbol, market="SH", currency="CNY", unit="元/股")
+    for row, period, value in zip(snapshot["evidence"]["items"], periods, values):
+        row.update(field="eps_basic_cum", period=period, value=value)
+    plan.update(symbol=symbol, earnings_basis=CUMULATIVE_BASIS, earnings_evidence_ids=["q2", "q0", "q1"])
+    plan["benchmark"]["currency"] = "CNY"
+    documents = [
+        {"period": period, "publication_date": publication, "basic_eps_cum": value,
+         "pdf_page": 2, "source": f"https://www1.hkexnews.hk/{period}.pdf", "sha256": "a" * 64}
+        for period, publication, value in zip(periods, ("2025-10-17", "2026-04-27", "2026-10-23"), values)
+    ]
+    issuer = {"version": 1, "symbol": symbol, "currency": "CNY", "basis": "ISSUER_CUMULATIVE_BASIC_EPS",
+              "reports": documents}
+
+    result = value_company(snapshot, plan, financials=issuer, now=CUTOFF)
+    assert result["model_version"] == "equity-valuation-2"
+    assert result["observed"]["ttm_basic_eps_proxy"] == Decimal("2.688")
+    assert "ttm_basic_eps" not in result["observed"]
+    assert result["observed"]["issuer_eps_reports"] == documents
+    with pytest.raises(ValueError, match="ISSUER_CUMULATIVE_EPS_EVIDENCE_REQUIRED"):
+        value_company(snapshot, plan, now=CUTOFF)
+    with pytest.raises(ValueError, match="ISSUER_EPS_TIE_OUT_MISMATCH"):
+        incorrect = issuer | {"reports": documents[:-1] + [documents[-1] | {"basic_eps_cum": 2}]}
+        value_company(snapshot, plan, financials=incorrect, now=CUTOFF)
+    snapshot["evidence"]["items"][0]["period"] = "2025-06-30"
+    with pytest.raises(ValueError, match="CUMULATIVE_EPS_PERIOD_MISMATCH"):
+        value_company(snapshot, plan, financials=issuer, now=CUTOFF)

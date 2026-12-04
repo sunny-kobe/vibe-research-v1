@@ -529,6 +529,7 @@ python -m v1_2.valuation .local/valuation-plan.json --research "$snapshot" > .lo
 ```
 
 - `--reported-financials` 可输入从发行人披露整理的四季基本 EPS 和非 GAAP FCF。程序核对标的、币种、报告期、发布日期和 EPS，保留每季来源链接。CLI 不联网核验用户提供的链接。[NVDA 四季披露示例](v1_2/examples/nvda-fy27q3-financials.json)
+- A 股累计基本 EPS 可采用 `earnings_basis: ANNUAL_PLUS_CURRENT_YTD_LESS_PRIOR_YTD`。提供上年全年、本期累计、上年同期累计的三个 `eps_basic_cum` 证据编号，确认股本口径可比，并通过 `--reported-financials` 提供三份预先核对的公告摘录。结果显示为滚动近似值，公告页码及原档指纹随估值归档保存。见 [601899 公告摘录](v1_2/examples/601899-issuer-cumulative-eps.json)。
 - 正常化 EPS、PE 估值、DCF 及反向 DCF 各自保留输入口径。DCF 按 5 年显式股东现金流和终值计算，反求前 5 年增长率的范围为 −99% 至 200%。当没有明确 FCFE 假设时，已披露历史 FCF 仍可查看，DCF 保持待核验。
 - 3／5／10 年场景按中途年度分红和期末退出价值计算 IRR，使用 365 天等间隔。VOO／QQQM 基准用同币种、用户指定总回报假设及买入持有权重。场景计算暂未纳入税费和汇率变化。永久损失压力以 Bear 第 5 年退出价为基础，在盈利永久折损情形下重算退出价。
 

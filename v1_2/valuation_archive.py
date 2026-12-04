@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 from .accounts import timestamp
 from .research_snapshot import DIGEST, MAX_PAYLOAD, read_object, read_snapshot
 from .state import encode
-from .valuation import MODEL_VERSION, report_from_sources
+from .valuation import CUMULATIVE_MODEL_VERSION, MODEL_VERSION, report_from_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_ARCHIVE = MAX_PAYLOAD * 3
@@ -95,7 +95,7 @@ def replay_valuation(path, research, *, include_report=False):
     stored, meta = read_valuation(path)
     snapshot, provenance = read_snapshot(research)
     expected_report = stored["report"]
-    if expected_report["model_version"] != MODEL_VERSION:
+    if expected_report["model_version"] not in {MODEL_VERSION, CUMULATIVE_MODEL_VERSION}:
         raise ValueError("VALUATION_REPLAY_MODEL_VERSION_UNSUPPORTED")
     if canonical_json(provenance) != canonical_json(expected_report["provenance"]["research"]):
         raise ValueError("VALUATION_REPLAY_RESEARCH_MISMATCH")
