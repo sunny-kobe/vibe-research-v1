@@ -13,10 +13,13 @@ from v1_1.data_quality import fetch_endpoint
 from .accounts import amount, timestamp
 from .calendar import CN, previous_trading_day, sessions
 from .opportunities import validate_item, write_pool
+from .research_snapshot import read_snapshot
 from .state import encode
 
 CN_STOCK = re.compile(r"(?:00|30|60|68)\d{4}")
 MIN_HISTORY = 252
+EARNINGS_FIELDS = ("revenue_cum", "net_profit_parent_cum", "net_profit_deducted_cum")
+QUARTER_ENDS = {(3, 31), (6, 30), (9, 30), (12, 31)}
 
 
 def complete_session(now):
@@ -75,7 +78,57 @@ def validate_history(result, symbol, now):
             "raw_sha256": sha256(raw).hexdigest(), "raw_path": str(path)}
 
 
-def screen_symbol(symbol, threshold, evidence_root):
+def earnings_summary(snapshot, metadata, symbol, now):
+    if (metadata["symbol"] != symbol or metadata["market"] not in {"CN", "SH", "SZ"}
+            or metadata["evidence_scope"] != "COMPLETE" or timestamp(metadata["captured_at"]) > now):
+        raise ValueError("FINANCIAL_SNAPSHOT_UNVERIFIED")
+    finished = timestamp(metadata["finished_at"])
+    by_period = {}
+    for row in snapshot["evidence"]["items"]:
+        if row.get("field") not in EARNINGS_FIELDS or row.get("source") != "sina_abstract":
+            continue
+        period = date.fromisoformat(row["period"])
+        fetched_at = timestamp(row["fetched_at"])
+        if ((period.month, period.day) not in QUARTER_ENDS or period > finished.astimezone(CN).date()
+                or period > fetched_at.astimezone(CN).date()
+                or fetched_at > finished or row.get("currency") != "CNY"
+                or row.get("unit") != "元" or row.get("symbol") != symbol
+                or row.get("endpoint") != "akshare.stock_financial_abstract"
+                or not row.get("id") or not row.get("raw_ref")):
+            raise ValueError("FINANCIAL_EVIDENCE_SCOPE_MISMATCH")
+        fields = by_period.setdefault(period, {})
+        field = row["field"]
+        if field in fields:
+            raise ValueError("DUPLICATE_FINANCIAL_EVIDENCE")
+        fields[field] = row
+    if not by_period:
+        raise ValueError("MISSING_FINANCIAL_EVIDENCE")
+    latest = max(by_period)
+    prior = latest.replace(year=latest.year - 1)
+    current, previous = by_period[latest], by_period.get(prior, {})
+    if set(current) != set(EARNINGS_FIELDS) or set(previous) != set(EARNINGS_FIELDS):
+        raise ValueError("SAME_PERIOD_FINANCIALS_INCOMPLETE")
+    rows = [current[field] for field in EARNINGS_FIELDS] + [previous[field] for field in EARNINGS_FIELDS]
+    if len({row["raw_ref"] for row in rows}) != 1:
+        raise ValueError("FINANCIAL_EVIDENCE_REFERENCE_MISMATCH")
+
+    current_values = {field: amount(current[field]["value"]) for field in EARNINGS_FIELDS}
+    previous_values = {field: amount(previous[field]["value"]) for field in EARNINGS_FIELDS}
+    if min(current_values["revenue_cum"], previous_values["revenue_cum"]) <= 0:
+        raise ValueError("FINANCIAL_REVENUE_MUST_BE_POSITIVE")
+    growth = {
+        field: (current_values[field] / previous_values[field] - 1
+                if previous_values[field] > 0 else None)
+        for field in EARNINGS_FIELDS
+    }
+    margin = current_values["net_profit_deducted_cum"] / current_values["revenue_cum"]
+    prior_margin = previous_values["net_profit_deducted_cum"] / previous_values["revenue_cum"]
+    return {"period": latest.isoformat(), "prior_period": prior.isoformat(), "growth": growth,
+            "deducted_margin_change": margin - prior_margin,
+            "source_ref": f"新浪财务摘要 SHA-256 {metadata['sha256']} 证据 " + ", ".join(row["id"] for row in rows)}
+
+
+def screen_symbol(symbol, threshold, evidence_root, *, financial_snapshot=None):
     if not CN_STOCK.fullmatch(symbol):
         raise ValueError("ONLY_CN_MAINLAND_STOCKS_SUPPORTED")
     result = fetch_endpoint("fetch_pe_history", symbol, out_root=evidence_root / symbol)
@@ -103,6 +156,22 @@ def screen_symbol(symbol, threshold, evidence_root):
             exit_condition="若正常化盈利显著低于已报告利润，复核估值假设。",
             source_refs=[f"{signal['source']} {signal['evidence_id']} SHA-256 {signal['raw_sha256']} {signal['raw_path']}"],
         )
+    if financial_snapshot is not None:
+        try:
+            finances = earnings_summary(*financial_snapshot, symbol, now)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            item["basis"] += " 同期财务证据待核验。"
+        else:
+            growth = finances["growth"]
+            labels = ("营收", "归母净利润", "扣非净利润")
+            observations = [
+                f"{label} {growth[field]:+.2%}" if growth[field] is not None else f"{label} 同期基数非正"
+                for field, label in zip(EARNINGS_FIELDS, labels, strict=True)
+            ]
+            points = finances["deducted_margin_change"] * 100
+            item["basis"] += (f" 新浪财务摘要累计口径 {finances['period']} 对 {finances['prior_period']}，"
+                              + "、".join(observations) + f"，扣非净利率变化 {points:+.2f} 个百分点。")
+            item["source_refs"].append(finances["source_ref"])
     return validate_item(item, now)
 
 
@@ -112,6 +181,7 @@ def main():
     parser.add_argument("symbols", nargs="+")
     parser.add_argument("--max-percentile", required=True)
     parser.add_argument("--evidence-root", type=Path, required=True)
+    parser.add_argument("--financial-snapshot", action="append", type=Path, default=[])
     args = parser.parse_args()
     try:
         threshold = amount(args.max_percentile)
@@ -121,13 +191,21 @@ def main():
             raise FileExistsError()
         if any(not CN_STOCK.fullmatch(symbol) for symbol in args.symbols):
             raise ValueError("ONLY_CN_MAINLAND_STOCKS_SUPPORTED")
-        items = [screen_symbol(symbol, threshold, args.evidence_root) for symbol in args.symbols]
+        snapshots = {}
+        for path in args.financial_snapshot:
+            snapshot, metadata = read_snapshot(path)
+            symbol = metadata["symbol"]
+            if symbol not in args.symbols or symbol in snapshots:
+                raise ValueError("FINANCIAL_SNAPSHOT_SCOPE_MISMATCH")
+            snapshots[symbol] = snapshot, metadata
+        items = [screen_symbol(symbol, threshold, args.evidence_root, financial_snapshot=snapshots.get(symbol))
+                 for symbol in args.symbols]
         write_pool(args.output, items)
         print(encode({"items": [{"symbol": row["symbol"], "classification": row["classification"]}
                                for row in items]}))
     except FileExistsError:
         parser.exit(1, "opportunity file already exists\n")
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         parser.exit(1, "could not run valuation screen\n")
 
 
