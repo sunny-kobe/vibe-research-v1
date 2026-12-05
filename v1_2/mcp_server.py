@@ -8,17 +8,22 @@ import json
 import sys
 from pathlib import Path
 
-from .dashboard import (alert_summary, monitor_report, monitor_status,
+from .dashboard import (alert_summary, api_response, monitor_report, monitor_status,
                         public_risk_summary, review_summary, signal_history, signal_summary)
+from .state import encode
 
 
 SERVER_NAME = "vibe-research-monitor"
 SERVER_VERSION = "1.2"
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 ROOT = Path(__file__).resolve().parents[1]
+PUBLIC_QUERIES = {
+    "get_market_overview": "/api/market/overview",
+    "get_etf_comparison": "/api/etf/comparison",
+}
 
 
-def tool_definition(name, description, properties=None):
+def tool_definition(name, description, properties=None, *, open_world=False):
     return {
         "name": name,
         "description": description,
@@ -27,7 +32,7 @@ def tool_definition(name, description, properties=None):
             "properties": properties or {},
             "additionalProperties": False,
         },
-        "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        "annotations": {"readOnlyHint": True, "openWorldHint": open_world},
     }
 
 
@@ -60,6 +65,15 @@ TOOLS = [
         "get_reference_risk",
         "Read the validated public reference-portfolio risk summary.",
     ),
+    tool_definition(
+        "get_market_overview",
+        "Fetch six public mainland China, Hong Kong, and US index snapshots with source timestamps and data quality.",
+        open_world=True,
+    ),
+    tool_definition(
+        "get_etf_comparison",
+        "Read published core ETF returns, fees, tracking metrics, and their evidence references.",
+    ),
 ]
 
 
@@ -68,7 +82,7 @@ def json_text(value):
 
 
 def result(value, is_error=False):
-    response = {"content": [{"type": "text", "text": json_text(value)}]}
+    response = {"content": [{"type": "text", "text": encode(value)}]}
     if is_error:
         response["isError"] = True
     return response
@@ -86,6 +100,10 @@ def read_limit(arguments):
 
 
 def call_tool(name, arguments, root, db_path):
+    if name in PUBLIC_QUERIES:
+        if arguments:
+            raise ValueError(f"{name} does not accept arguments")
+        return api_response(PUBLIC_QUERIES[name], root, db_path)
     report = monitor_report(root)
     if name == "get_monitor_status":
         return monitor_status(report)
@@ -130,7 +148,7 @@ def handle(request, root, db_path):
             "protocolVersion": selected,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-            "instructions": "Read-only monitor queries. Account writes, trading, and notification sends are unavailable.",
+            "instructions": "Read-only market, ETF research, and monitor queries.",
         }}
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": TOOLS}}

@@ -6,7 +6,7 @@
 
 ## 安装
 
-监控和 Dashboard 使用 Python 3.12 标准库。回测、原版端点和浏览器测试使用锁定依赖。已有上游目录可直接复用。
+监控、Dashboard 和 MCP 使用 Python 3.12，并通过项目锁定依赖安装 PDF 读取等组件。已有上游目录可直接复用。
 
 ```sh
 ./scripts/bootstrap
@@ -80,7 +80,10 @@ Dashboard 同时提供仅绑定回环地址的只读查询接口。`GET /api/mon
 
 Dashboard 的「信号历史」读取 `GET /api/monitor/events`，显示最近 10 条触发与失效时间、失效原因和对应投递状态。该接口由同源 Dashboard 携带 `X-Vibe-Local-View: monitor-events` 调用。事件引用包括记录 ID、运行 ID、确认 K 线时点与规则版本。响应限于事件元数据。
 
-本地 MCP 查询服务使用 stdio JSON-RPC，启动命令为 `./scripts/vibe mcp`。它只提供 `get_monitor_status`、`get_signal`、`get_alert_history`、`get_decision_reviews` 、`get_reference_risk` 和 `get_signal_history` 六个只读工具。可以把 `/absolute/path/to/scripts/vibe` 作为 MCP command，参数使用 `mcp`。`get_signal_history` 支持按 `symbol` 筛选并指定 `limit`（1 至 50）。该服务不提供账户、交易、通知发送或研究写入工具。
+本地 MCP 查询服务使用 stdio JSON-RPC，启动命令为 `./scripts/vibe mcp`。可将仓库内 `scripts/vibe` 的绝对路径设为 MCP command，参数为 `["mcp"]`。先按安装步骤同步锁定依赖。
+
+- `get_market_overview` 查询六个公开指数快照，保留报价时间、来源及新鲜度。 `get_etf_comparison` 读取三只核心 ETF 已核对的公开收益、费率、跟踪误差和证据引用。
+- `get_monitor_status`、`get_signal`、`get_alert_history`、`get_decision_reviews`、`get_reference_risk` 和 `get_signal_history` 查询监控与研究摘要。`get_signal_history` 支持按 `symbol` 筛选并指定 `limit`（1 至 50）。
 
 ### 市场概况
 

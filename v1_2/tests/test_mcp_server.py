@@ -4,7 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from v1_2.mcp_server import TOOLS
+from v1_2.mcp_server import TOOLS, handle
 from v1_2.monitor import str_id
 from v1_2.state import connect, queue
 
@@ -26,7 +26,8 @@ def notify(process, payload):
 def test_mcp_tools_are_read_only_and_do_not_expose_writes():
     names = {tool["name"] for tool in TOOLS}
     assert names == {"get_monitor_status", "get_signal", "get_alert_history",
-                     "get_decision_reviews", "get_reference_risk", "get_signal_history"}
+                     "get_decision_reviews", "get_reference_risk", "get_signal_history",
+                     "get_market_overview", "get_etf_comparison"}
     assert all(tool["annotations"]["readOnlyHint"] for tool in TOOLS)
 
 
@@ -64,7 +65,7 @@ def test_mcp_stdio_protocol_and_real_report_queries(tmp_path):
         assert initialized["result"]["serverInfo"]["name"] == "vibe-research-monitor"
         notify(process, {"jsonrpc": "2.0", "method": "notifications/initialized"})
         listed = request(process, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-        assert len(listed["result"]["tools"]) == 6
+        assert len(listed["result"]["tools"]) == len(TOOLS)
         status = request(process, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                                    "params": {"name": "get_monitor_status", "arguments": {}}})
         status_payload = json.loads(status["result"]["content"][0]["text"])
@@ -94,3 +95,24 @@ def test_mcp_stdio_protocol_and_real_report_queries(tmp_path):
         process.stdin.close()
         process.terminate()
         process.wait(timeout=5)
+
+
+def test_public_mcp_queries_reuse_validated_dashboard_payloads(tmp_path, monkeypatch):
+    from decimal import Decimal
+    from v1_2.dashboard import api_response
+    from v1_2.state import encode
+
+    monkeypatch.setattr("v1_2.dashboard.market_overview", lambda: {
+        "indices": [{"symbol": "hkHSI", "status": "UNKNOWN", "price": None}],
+    })
+    monkeypatch.setattr("v1_2.dashboard.compare_core_etfs", lambda as_of: {
+        "funds": [{"symbol": "563360", "annual_management_fee_pct": Decimal("0.15")}],
+    })
+    database = tmp_path / "unused.sqlite3"
+    for name, path in (("get_market_overview", "/api/market/overview"),
+                       ("get_etf_comparison", "/api/etf/comparison")):
+        response = handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": name}}, tmp_path, database)
+        payload = json.loads(response["result"]["content"][0]["text"])
+        assert payload == json.loads(encode(api_response(path, tmp_path, database)))
+    assert not database.exists()
