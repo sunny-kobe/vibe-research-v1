@@ -7,7 +7,9 @@ import argparse
 import json
 import sys
 from pathlib import Path
+import re
 
+from .backtest_archive import report_summary
 from .dashboard import (alert_summary, api_response, monitor_report, monitor_status,
                         public_risk_summary, review_summary, signal_history, signal_summary)
 from .state import encode
@@ -23,13 +25,14 @@ PUBLIC_QUERIES = {
 }
 
 
-def tool_definition(name, description, properties=None, *, open_world=False):
+def tool_definition(name, description, properties=None, *, open_world=False, required=()):
     return {
         "name": name,
         "description": description,
         "inputSchema": {
             "type": "object",
             "properties": properties or {},
+            "required": list(required),
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": open_world},
@@ -74,6 +77,14 @@ TOOLS = [
         "get_etf_comparison",
         "Read published core ETF returns, fees, tracking metrics, and their evidence references.",
     ),
+    tool_definition(
+        "get_backtest_result",
+        "Read archived ETF backtest metrics and evidence for one symbol. Defaults to the latest published audit.",
+        {"symbol": {"type": "string", "minLength": 1},
+         "strategy": {"type": "string", "minLength": 1},
+         "run_id": {"type": "string", "minLength": 1}},
+        required=("symbol",),
+    ),
 ]
 
 
@@ -104,6 +115,17 @@ def call_tool(name, arguments, root, db_path):
         if arguments:
             raise ValueError(f"{name} does not accept arguments")
         return api_response(PUBLIC_QUERIES[name], root, db_path)
+    if name == "get_backtest_result":
+        if arguments.keys() - {"symbol", "strategy", "run_id"}:
+            raise ValueError("unexpected backtest arguments")
+        for key, pattern in (("symbol", r"[A-Za-z0-9]{1,16}"),
+                             ("strategy", r"[a-z0-9_]{1,48}"), ("run_id", r"[A-Za-z0-9_-]{1,80}")):
+            if key != "symbol" and key not in arguments:
+                continue
+            value = arguments.get(key)
+            if not isinstance(value, str) or not re.fullmatch(pattern, value):
+                raise ValueError(f"invalid {key}")
+        return report_summary(root, arguments["symbol"].upper(), arguments.get("strategy"), arguments.get("run_id"))
     report = monitor_report(root)
     if name == "get_monitor_status":
         return monitor_status(report)

@@ -83,6 +83,7 @@ Dashboard 的「信号历史」读取 `GET /api/monitor/events`，显示最近 1
 本地 MCP 查询服务使用 stdio JSON-RPC，启动命令为 `./scripts/vibe mcp`。可将仓库内 `scripts/vibe` 的绝对路径设为 MCP command，参数为 `["mcp"]`。先按安装步骤同步锁定依赖。
 
 - `get_market_overview` 查询六个公开指数快照，保留报价时间、来源及新鲜度。 `get_etf_comparison` 读取三只核心 ETF 已核对的公开收益、费率、跟踪误差和证据引用。
+- `get_backtest_result` 按 `symbol` 查询已发布的 ETF 审计回测。可传 `strategy` 缩小范围，也可传 `run_id` 读回指定历史版本。默认读取最近发布的审计，返回指标、限制、引擎版本和归档指纹。策略缺少证据时保留原有状态和空指标。
 - `get_monitor_status`、`get_signal`、`get_alert_history`、`get_decision_reviews`、`get_reference_risk` 和 `get_signal_history` 查询监控与研究摘要。`get_signal_history` 支持按 `symbol` 筛选并指定 `limit`（1 至 50）。
 
 ### 市场概况

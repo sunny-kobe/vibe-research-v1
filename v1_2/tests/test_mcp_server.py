@@ -27,7 +27,7 @@ def test_mcp_tools_are_read_only_and_do_not_expose_writes():
     names = {tool["name"] for tool in TOOLS}
     assert names == {"get_monitor_status", "get_signal", "get_alert_history",
                      "get_decision_reviews", "get_reference_risk", "get_signal_history",
-                     "get_market_overview", "get_etf_comparison"}
+                     "get_market_overview", "get_etf_comparison", "get_backtest_result"}
     assert all(tool["annotations"]["readOnlyHint"] for tool in TOOLS)
 
 
@@ -116,3 +116,50 @@ def test_public_mcp_queries_reuse_validated_dashboard_payloads(tmp_path, monkeyp
         payload = json.loads(response["result"]["content"][0]["text"])
         assert payload == json.loads(encode(api_response(path, tmp_path, database)))
     assert not database.exists()
+
+
+def test_backtest_query_preserves_report_identity_and_refuses_mismatched_archives(tmp_path):
+    base = tmp_path / "outputs/v1_1"
+    run = base / "runs/audit-1"
+    (run / "backtests").mkdir(parents=True)
+    summary = {"run_id": "audit-1", "report_version": "1.2", "generated_at": "2026-12-01T12:00:00+00:00",
+               "backtests": {"path": "runs/audit-1/backtests/matrix.json", "count": 2}}
+    pointer = {key: summary[key] for key in ("run_id", "report_version", "generated_at")}
+    pointer["summary_path"] = "runs/audit-1/summary.json"
+    (base / "latest.json").write_text(json.dumps(pointer))
+    (run / "summary.json").write_text(json.dumps(summary))
+    raw = {"results": [
+        {"symbol": "VOO", "strategy": "buy_hold", "market": "US", "status": "PARTIAL",
+         "metrics": {"total_return": .2, "private": "PRIVATE_FIXTURE"},
+         "run_card": {"engine_version": "V1.2-ledger-1", "cash_distributions": {"path": "PRIVATE_FIXTURE"}},
+         "provenance": {"endpoint": "yahoo_kline", "raw_refs": ["PRIVATE_FIXTURE"]},
+         "ledger": {"private": "PRIVATE_FIXTURE"}},
+        {"symbol": "VOO", "strategy": "valuation_trend", "status": "NOT_VERIFIED", "reason": "缺少 ETF 历史估值序列"},
+    ]}
+    matrix = run / "backtests/matrix.json"
+    matrix.write_text(json.dumps(raw))
+
+    def call(**arguments):
+        response = handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": "get_backtest_result", "arguments": arguments}},
+                          tmp_path, tmp_path / "unused.sqlite3")
+        text = response["result"]["content"][0]["text"]
+        assert "PRIVATE_FIXTURE" not in text
+        return json.loads(text)
+
+    payload = call(symbol="voo")
+    assert payload["run_id"] == "audit-1" and payload["report_version"] == "1.2"
+    buy, unavailable = payload["results"]
+    assert buy["metrics"] == {"total_return": .2}
+    assert buy["run_card"] == {"engine_version": "V1.2-ledger-1"}
+    assert unavailable["status"] == "NOT_VERIFIED" and unavailable["metrics"] is None
+    assert call(symbol="VOO", strategy="valuation_trend", run_id="audit-1")["results"] == [unavailable]
+    assert call(symbol="QQQM")["status"] == "NO_MATCH"
+
+    (base / "latest.json").write_text(json.dumps(pointer | {"report_version": "wrong"}))
+    assert call(symbol="VOO")["status"] == "UNKNOWN"
+    assert call(symbol="VOO", run_id="audit-1")["results"] == [buy, unavailable]
+    outside = tmp_path / "private.json"
+    matrix.rename(outside)
+    matrix.symlink_to(outside)
+    assert call(symbol="VOO", run_id="audit-1")["status"] == "UNKNOWN"
