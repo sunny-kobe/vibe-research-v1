@@ -55,6 +55,12 @@ ETF 价格档位、涨跌幅及除权参考使用交易所规则口径。撮合�
 
 ## 测试与使用边界
 
+### 2026-12-05 Linux 用户服务和恢复
+
+代码提交 `50f7967` 在 Ubuntu 24.04 上通过了实际 systemd 用户服务演练。将已跟踪项目文件复制到包含空格和百分号的新路径，生成通知关闭的服务并通过 `systemd-analyze --user verify`。服务先后启动、重启和停止。两个进程各写入新轮次，SQLite 与 `latest.json` 的运行编号一致。journal 读回重启后的 `88557c161ac9472fa6b7c67c464bc990`，状态为 `CLOSED`。
+
+运行中完成一致性备份，停止后恢复到独立数据库。只读健康查询确认恢复库中的运行编号，保留两条轮询记录，通知队列为零。本地 234 项通过，无跳过。Ubuntu CI 233 项通过，一项需要本机真实报告的 Chrome 用例跳过。此轮覆盖隔离 Linux 用户服务与 SQLite 恢复。目标主机迁移、可逆升级和多交易日盘中运行继续待验。[GitHub Actions 运行](https://github.com/sunny-kobe/vibe-research-v1/actions/runs/47452350989)
+
 ### 2026-12-05 Worker 故障恢复
 
 用 macOS 上的真实 Supervisor 及 Shadow Worker，在隔离 SQLite 中执行两次故障演练。第一次在首轮提交前用 SIGSTOP 暂停子进程。修复前 Supervisor 等到演练结束才停止，库中没有新轮次。修复后 Supervisor 记录缺失心跳并更换子进程，替代进程写入首轮，`latest.json` 与 SQLite 的运行编号一致。
