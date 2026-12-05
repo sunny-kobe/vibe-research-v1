@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -31,6 +32,21 @@ def child_args(args):
 def health_state(db_path, max_age_seconds):
     report = read_summary(db_path)
     return health_snapshot(report, datetime.now(timezone.utc), max_age_seconds)
+
+
+def heartbeat_failure(db_path, child_age, startup_grace, max_age):
+    # An inherited round can already be stale when a replacement starts.
+    if child_age < max(startup_grace, max_age):
+        return None
+    try:
+        health = health_state(db_path, max_age)
+    except (OSError, sqlite3.DatabaseError, ValueError):
+        return "unreadable heartbeat"
+    if health["heartbeat_age_seconds"] is None:
+        return "missing heartbeat"
+    if health["health_status"] == "STALE":
+        return "stale heartbeat"
+    return None
 
 
 def terminate(process, timeout):
@@ -78,16 +94,17 @@ def run(args):
                 terminate(process, args.terminate_timeout_seconds)
                 return 0
 
-            if time.monotonic() - child_started >= args.startup_grace_seconds:
-                health = health_state(args.db, args.health_max_age_seconds)
-                if health["health_status"] == "STALE":
-                    print("supervisor restarting stale monitor", file=sys.stderr, flush=True)
-                    terminate(process, args.terminate_timeout_seconds)
-                    restarts += 1
-                    if restarts > args.max_restarts:
-                        return 1
-                    time.sleep(args.restart_backoff_seconds)
-                    break
+            failure = heartbeat_failure(args.db, time.monotonic() - child_started,
+                                        args.startup_grace_seconds, args.health_max_age_seconds)
+            if failure:
+                print(f"supervisor detected {failure} in monitor pid={process.pid}", file=sys.stderr, flush=True)
+                terminate(process, args.terminate_timeout_seconds)
+                restarts += 1
+                if restarts > args.max_restarts:
+                    print(f"supervisor stopped after {args.max_restarts} restarts", file=sys.stderr, flush=True)
+                    return 1
+                time.sleep(args.restart_backoff_seconds)
+                break
             time.sleep(args.poll_seconds)
 
     if process is not None:

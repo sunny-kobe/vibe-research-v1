@@ -42,7 +42,7 @@ tail -f work/v1_2/monitor.log
 
 停止时运行 `./scripts/vibe stop`。脚本会核对 PID 对应命令属于本项目后再发送 SIGTERM，SQLite 进程锁仍避免重复监控。健康检查返回当前心跳年龄、市场状态和最后有效行情时间。数据及日志位于本地 `work/v1_2/`。
 
-需要前台进程监察时运行 `./scripts/vibe supervise`。Supervisor 只在监控子进程退出或心跳超过阈值后重启，日历未核验和行情降级仍原样保留。默认最多连续重启 3 次，收到 SIGTERM 后会先停止子进程。可以用 `--max-runtime-seconds` 做有界恢复演练。
+需要前台进程监察时运行 `./scripts/vibe supervise`。监控子进程退出会触发重启。每次启动后先等待启动宽限和心跳阈值两者中的较长时间，再检查 SQLite 心跳。缺失、不可读或过期的心跳会触发重启。日历待核验和行情降级时，只要心跳有效，监控就继续运行。一次 Supervisor 运行默认最多重启 3 次。收到 SIGTERM 后会先停止子进程。可以用 `--max-runtime-seconds` 做有界恢复演练。
 
 需要登录后自动运行时，可以生成用户级服务配置。生成命令只输出文件，不安装或启用系统服务。
 
