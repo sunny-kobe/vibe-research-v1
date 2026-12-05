@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from statistics import stdev
+from statistics import mean, stdev
 from typing import Any, Dict
 
 import pandas as pd
@@ -44,7 +44,9 @@ ETF_UNIVERSE = {
     "QQQM": ("QQQM", "US", "QQQM"),
 }
 LEDGER_METRICS = ("total_return", "time_weighted_return", "xirr", "max_drawdown", "fees", "final_value",
-                  "max_capital_exposure", "average_capital_exposure", "annualized_volatility")
+                  "max_capital_exposure", "average_capital_exposure", "annualized_volatility",
+                  "cagr", "sharpe", "sortino", "trade_count", "holding_sessions")
+RISK_SESSIONS_PER_YEAR = 252
 STRATEGY_MODELS = {"buy_hold": "buy_hold", "monthly_dca": "monthly_external",
                    "staged": "six_batches", "prefunded": "prefunded", "ma200": "ma200"}
 
@@ -463,6 +465,25 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
     final_value = equity[-1]["value"]
     flows = schedule + [(last_day, final_value)]
     invested = sum(contributions.values())
+    elapsed_days = (last_day - schedule[0][0]).days
+    cagr = None
+    if elapsed_days and nav >= 0:
+        try:
+            annualized_growth = nav ** (365 / elapsed_days) - 1
+        except OverflowError:
+            annualized_growth = math.inf
+        if math.isfinite(annualized_growth):
+            cagr = annualized_growth
+
+    volatility = sharpe = sortino = None
+    if len(daily_returns) == len(equity) > 1:
+        scale = math.sqrt(RISK_SESSIONS_PER_YEAR)
+        deviation = stdev(daily_returns)
+        average_return = mean(daily_returns)
+        downside = math.sqrt(mean(min(value, 0.0) ** 2 for value in daily_returns))
+        volatility = deviation * scale
+        sharpe = average_return / deviation * scale if deviation else None
+        sortino = average_return / downside * scale if downside else None
     return {"model": model, "cash_flows": [{"date": day.isoformat(), "amount": value} for day, value in flows],
             "final_value": final_value, "invested": invested, "fees": fees, "idle_cash_return": cash_yield,
             "xirr": calculate_xirr(flows) if last_day > schedule[0][0] else None,
@@ -471,8 +492,8 @@ def simulate_cash_flow_model(df, model, amount, cash_rate=0.0, market="US", *,
             "max_capital_exposure": max(exposure_observations, default=None),
             "average_capital_exposure": (sum(exposure_observations) / len(exposure_observations)
                                          if exposure_observations else None),
-            "annualized_volatility": (stdev(daily_returns) * math.sqrt(252)
-                                      if len(daily_returns) == len(equity) > 1 else None),
+            "annualized_volatility": volatility, "cagr": cagr, "sharpe": sharpe, "sortino": sortino,
+            "trade_count": len(trades), "holding_sessions": sum(row["shares"] > 0 for row in equity),
             "trades": trades, "equity": equity, "blocked": blocked,
             "status": "PARTIAL" if blocked else "PASS", "distribution_cash": distributions_ledger.paid,
             "distribution_currency": currency,
@@ -692,7 +713,7 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
         "status": status, "reason": ledger.get("reason") or ("未核验历史实际参考价，无法撮合" if metrics is None else None),
         "metrics": metrics, "ledger": ledger, "provenance": asdict(loader.provenance[code]), "metadata": metadata,
         "cost_sensitivity": cost_sensitivity,
-        "run_card": {"engine_version": "V1.2-ledger-5", "code_commit": _git_commit(), "data_hash": metadata["data_hash"],
+        "run_card": {"engine_version": "V1.2-ledger-6", "code_commit": _git_commit(), "data_hash": metadata["data_hash"],
                      "evaluation_data_hash": _hash_frame(df),
                      "first_simulated_bar": ledger.get("equity", [{}])[0].get("date"),
                      "last_simulated_bar": ledger.get("equity", [{}])[-1].get("date"),
@@ -700,6 +721,7 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
                      "signal_price_basis": ledger.get("signal_price_basis"),
                      "ma_days": ma_days if model == "ma200" else None,
                      "initial_etf_weight": initial_etf_weight if model == "buy_hold" else None,
+                     "risk_sessions_per_year": RISK_SESSIONS_PER_YEAR, "risk_target_return": 0.0,
                      "costs": asdict(trading_rules(market, "etf", symbol)),
                      "cash_distributions": distribution_source},
         "limitations": ["现金分红仅计入所附分派档案，拆合股、税费及分红再投资待核验", "佣金为示例费率",

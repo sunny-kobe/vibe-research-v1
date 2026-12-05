@@ -3,7 +3,8 @@ import json
 import pandas as pd
 import pytest
 
-from v1_1.etf_backtest import MemoryLoader, SymbolProvenance, run_walk_forward, simulate_cash_flow_model
+from v1_1.etf_backtest import (MemoryLoader, SymbolProvenance, ledger_metrics, run_walk_forward,
+                               simulate_cash_flow_model)
 
 
 def cached_loader(root, frame):
@@ -80,3 +81,28 @@ def test_partial_buy_hold_keeps_cash_and_risk_metrics_in_one_ledger():
     assert ledger["final_value"] == 880
     assert ledger["annualized_volatility"] == pytest.approx(pd.Series([0, .12, 880 / 1120 - 1]).std() * 252**.5)
     assert ledger["cash_flows"][0]["amount"] == -1000
+    returns = pd.Series([0, .12, 880 / 1120 - 1])
+    metrics = ledger_metrics(ledger)
+    assert metrics["sharpe"] == pytest.approx(returns.mean() / returns.std() * 252**.5)
+    assert metrics["sortino"] == pytest.approx(returns.mean() / ((880 / 1120 - 1)**2 / 3)**.5 * 252**.5)
+    assert metrics["cagr"] == pytest.approx(.88**(365 / 4) - 1)
+    assert metrics["trade_count"] == 1
+    assert metrics["holding_sessions"] == 3
+
+
+def test_risk_ratios_use_unit_returns_and_leave_undefined_values_empty():
+    days = pd.to_datetime(["2025-01-31", "2025-02-03"])
+    frame = pd.DataFrame({"open": [10., 20.], "close": [10., 20.]}, index=days)
+    metrics = ledger_metrics(simulate_cash_flow_model(frame, "monthly_external", 100))
+    assert metrics["total_return"] == .5
+    assert metrics["cagr"] == pytest.approx(2**(365 / 3) - 1)
+    assert metrics["sharpe"] == pytest.approx(252**.5 / 2**.5)
+    assert metrics["sortino"] is None
+    assert metrics["trade_count"] == 2
+
+    frame.loc[:, ["open", "close"]] = 10.
+    flat = ledger_metrics(simulate_cash_flow_model(frame, "buy_hold", 100))
+    assert flat["annualized_volatility"] == flat["cagr"] == 0
+    assert flat["sharpe"] is flat["sortino"] is None
+    single = ledger_metrics(simulate_cash_flow_model(frame.iloc[:1], "buy_hold", 100))
+    assert single["annualized_volatility"] is single["cagr"] is None
