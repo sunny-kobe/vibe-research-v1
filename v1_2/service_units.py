@@ -4,25 +4,27 @@ from html import escape
 from pathlib import Path
 
 
+def systemd_value(value):
+    escaped = str(value).replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    escaped = escaped.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    return f'"{escaped}"'
+
+
 def render_systemd(root, python):
     root = Path(root).resolve()
-    log = root / "work" / "v1_2" / "supervisor.log"
     return f"""[Unit]
 Description=Vibe Research local monitor supervisor
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory={root}
-ExecStart={root / 'scripts' / 'vibe'} supervise
-Environment=VIBE_RESEARCH_PYTHON={python}
+ExecStart=:{systemd_value(root / 'scripts' / 'vibe')} supervise
+Environment={systemd_value(f'VIBE_RESEARCH_PYTHON={python}')}
 Environment=VIBE_NOTIFY_CHANNEL=off
-Environment=VIBE_MONITOR_DB={root / 'work' / 'v1_2' / 'monitor.sqlite3'}
-Environment=VIBE_MONITOR_REPORT={root / 'outputs' / 'v1_2' / 'latest.json'}
-Environment=VIBE_LEDGER_PATH={root / '.local' / 'ledger.json'}
-StandardOutput=append:{log}
-StandardError=append:{log}
+Environment={systemd_value(f"VIBE_MONITOR_DB={root / 'work' / 'v1_2' / 'monitor.sqlite3'}")}
+Environment={systemd_value(f"VIBE_MONITOR_REPORT={root / 'outputs' / 'v1_2' / 'latest.json'}")}
+Environment={systemd_value(f"VIBE_LEDGER_PATH={root / '.local' / 'ledger.json'}")}
+StandardOutput=journal
+StandardError=journal
 Restart=on-failure
 RestartSec=15
 KillMode=control-group

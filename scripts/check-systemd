@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo"
+scratch=$(mktemp -d)
+checkout="$scratch/Vibe Research % checkout"
+unit_file_name="vibe-research-check-${scratch##*.}.service"
+unit_file="$scratch/$unit_file_name"
+unit_linked=0
+
+cleanup() {
+    local result=$?
+    if (( unit_linked )); then
+        if (( result )); then
+            systemctl --user status "$unit_file_name" --no-pager || true
+            journalctl --user -u "$unit_file_name" --no-pager -n 40 || true
+        fi
+        systemctl --user stop "$unit_file_name" || result=1
+        systemctl --user disable "$unit_file_name" || result=1
+    fi
+    rm -rf -- "$scratch"
+    exit "$result"
+}
+trap cleanup EXIT
+
+mkdir "$checkout"
+git ls-files -z | tar --null -T - -cf - | tar -xf - -C "$checkout"
+python=$(command -v python3.12)
+runtime="$scratch/Python % runtime"
+ln -s "$python" "$runtime"
+export VIBE_RESEARCH_PYTHON="$runtime"
+"$checkout/scripts/vibe" systemd-unit > "$unit_file"
+systemd-analyze --user verify "$unit_file"
+systemctl --user link "$unit_file"
+unit_linked=1
+systemctl --user start "$unit_file_name"
+
+database="$checkout/work/v1_2/monitor.sqlite3"
+report="$checkout/outputs/v1_2/latest.json"
+wait_for_round() {
+    "$python" - "$database" "$report" "$1" <<'PY'
+import json
+from pathlib import Path
+import sqlite3
+import sys
+from time import monotonic, sleep
+
+database, report = map(Path, sys.argv[1:3])
+previous = sys.argv[3]
+deadline = monotonic() + 80
+while monotonic() < deadline:
+    if database.is_file() and report.is_file():
+        published = json.loads(report.read_text())
+        with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
+            row = db.execute("SELECT id FROM rounds ORDER BY rowid DESC LIMIT 1").fetchone()
+        if row and row[0] != previous and row[0] == published["run_id"]:
+            assert published["mode"] == "shadow"
+            print(row[0])
+            break
+    sleep(0.5)
+else:
+    raise SystemExit("No new run ID agreed between SQLite and latest.json")
+PY
+}
+
+first_run=$(wait_for_round "")
+systemctl --user is-active "$unit_file_name"
+first_pid=$(systemctl --user show "$unit_file_name" --property=MainPID --value)
+systemctl --user restart "$unit_file_name"
+second_run=$(wait_for_round "$first_run")
+second_pid=$(systemctl --user show "$unit_file_name" --property=MainPID --value)
+[[ "$first_pid" != 0 && "$second_pid" != 0 && "$first_pid" != "$second_pid" ]]
+printf 'systemd committed rounds %s and %s\n' "$first_run" "$second_run"
+for attempt in {1..10}; do
+    if journalctl --user -u "$unit_file_name" --no-pager -n 25 | grep -F "run=$second_run"; then
+        break
+    fi
+    [[ "$attempt" != 10 ]]
+    sleep 1
+done
+
+"$checkout/scripts/vibe" v1_2.maintenance backup "$database" "$scratch/backup.sqlite3"
+systemctl --user stop "$unit_file_name"
+[[ $(systemctl --user show "$unit_file_name" --property=MainPID --value) == 0 ]]
+"$checkout/scripts/vibe" v1_2.maintenance restore "$scratch/backup.sqlite3" "$scratch/restored.sqlite3"
+"$checkout/scripts/vibe" monitor health --db "$scratch/restored.sqlite3" > "$scratch/restored-health.json"
+"$python" - "$scratch" "$first_run" "$second_run" <<'PY'
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+root = Path(sys.argv[1])
+expected = set(sys.argv[2:])
+health = json.loads((root / "restored-health.json").read_text())
+with sqlite3.connect((root / "restored.sqlite3").as_uri() + "?mode=ro", uri=True) as db:
+    rounds = {row[0] for row in db.execute("SELECT id FROM rounds")}
+    assert expected <= rounds and health["run_id"] in rounds
+    assert db.execute("SELECT COUNT(*) FROM outbox").fetchone() == (0,)
+print(f"Restored {len(rounds)} rounds with an empty notification queue")
+PY

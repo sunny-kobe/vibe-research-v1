@@ -26,3 +26,9 @@ jobs:
       - run: python -m pytest -q v1_1/tests v1_2/tests
         env:
           VIBE_TEST_UPSTREAM_HOME: ${{ github.workspace }}/Vibe-Research
+      - name: Verify Linux user service and SQLite recovery
+        timeout-minutes: 5
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          XDG_RUNTIME_DIR="/run/user/$(id -u)" bash scripts/check-systemd

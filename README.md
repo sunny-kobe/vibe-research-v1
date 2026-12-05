@@ -51,7 +51,7 @@ tail -f work/v1_2/monitor.log
 ./scripts/vibe systemd-unit > /tmp/vibe-research-monitor.service
 ```
 
-macOS 将 plist 复制到 `~/Library/LaunchAgents/` 后，用 `launchctl bootstrap gui/$(id -u) <plist>` 加载。Linux 将 service 文件复制到 `~/.config/systemd/user/` 后，用 `systemctl --user daemon-reload` 和 `systemctl --user enable --now vibe-research-monitor.service` 加载。停止和卸载前先读取服务状态，避免影响其他项目。服务模板默认 `VIBE_NOTIFY_CHANNEL=off`，正式通知仍需单独启用。
+macOS 创建 `work/v1_2` 日志目录，将 plist 复制到 `~/Library/LaunchAgents/` 后，用 `launchctl bootstrap gui/$(id -u) <plist>` 加载。Linux 将 service 文件复制到 `~/.config/systemd/user/` 后，用 `systemctl --user daemon-reload` 和 `systemctl --user enable --now vibe-research-monitor.service` 加载。通过 `journalctl --user -u vibe-research-monitor.service` 查看日志，用 `systemctl --user status vibe-research-monitor.service` 核对状态。服务模板默认 `VIBE_NOTIFY_CHANNEL=off`，正式通知仍需单独启用。
 
 盘中每轮重新获取报价，并在策略评估前复查新鲜度。已验证的完整 5 分钟窗口只可在同一标的、同一截止时间复用，复用记录标为 `REUSED`，策略证据的 `bar_round_id` 指向首次取到该窗口的运行。切换到新的截止点或进程重启后重新取数。新窗口取数失败时，策略保持 UNKNOWN。
 
