@@ -8,7 +8,7 @@ import re
 METRICS = ("total_return", "time_weighted_return", "xirr", "max_drawdown", "fees", "final_value",
            "max_capital_exposure", "average_capital_exposure", "annualized_volatility",
            "cagr", "sharpe", "sortino", "trade_count", "holding_sessions")
-RUN_FIELDS = ("engine_version", "code_commit", "data_hash", "evaluation_data_hash", "start", "end",
+RUN_FIELDS = ("engine_version", "code_commit", "data_hash", "evaluation_data_hash", "execution_window_hash", "start", "end",
               "first_simulated_bar", "last_simulated_bar", "amount", "model", "signal_price_basis",
               "ma_days", "initial_etf_weight", "risk_sessions_per_year", "risk_target_return")
 

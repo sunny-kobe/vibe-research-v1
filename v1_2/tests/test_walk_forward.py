@@ -33,6 +33,15 @@ def test_walk_forward_selects_before_test_and_keeps_auditable_ledgers(tmp_path, 
     assert first["training"]["end"] < first["test"]["start"]
     assert first["test"]["end"] < second["test"]["start"]
     assert first["status"] == "EVALUATED"
+    test = first["test"]
+    selected = test["strategies"]["selected"]["metrics"]
+    for role, comparison in test["benchmark_comparisons"].items():
+        benchmark = test["strategies"][role]["metrics"]
+        assert comparison["twr_difference"] == pytest.approx(
+            selected["time_weighted_return"] - benchmark["time_weighted_return"])
+        assert comparison["max_drawdown_difference"] == pytest.approx(
+            selected["max_drawdown"] - benchmark["max_drawdown"])
+    assert set(test["benchmark_comparisons"]) == {"buy_hold", "fixed_ma200", "exposure_benchmark"}
     best = max(item["metrics"]["time_weighted_return"] for item in first["candidates"].values())
     assert first["candidates"][str(first["selected_ma_days"])]["metrics"]["time_weighted_return"] == best
     training_exposure = first["candidates"][str(first["selected_ma_days"])]["metrics"]["average_capital_exposure"]
@@ -70,6 +79,31 @@ def test_missing_warmup_for_one_candidate_prevents_selection(tmp_path, monkeypat
     assert first["reason"] == "INCOMPLETE_TRAINING_CANDIDATES"
     assert first["selected_ma_days"] is None
     assert first["test"]["strategies"] == {}
+
+
+def test_holdout_with_mismatched_execution_data_withholds_excess_return(tmp_path, monkeypatch):
+    from v1_1 import etf_backtest
+
+    monkeypatch.delenv("VIBE_CASH_DISTRIBUTIONS", raising=False)
+    days = pd.bdate_range("2024-01-01", periods=240)
+    frame = pd.DataFrame({"open": 10.0, "close": 10.0}, index=days)
+    start, split, end = (days[i].date().isoformat() for i in (201, 218, -1))
+    original = etf_backtest.run_backtest
+
+    def run(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if args[1] == "buy_hold" and args[2] == split:
+            result["run_card"]["execution_window_hash"] = "different"
+        return result
+
+    monkeypatch.setattr(etf_backtest, "run_backtest", run)
+    report = etf_backtest.run_ma200_holdout("VOO", start, split, end, 500, tmp_path,
+                                           loader=cached_loader(tmp_path, frame))
+    assert report["windows"]["in_sample"]["buy_hold_comparison"]["twr_difference"] == 0
+    holdout = report["windows"]["holdout"]
+    assert holdout["state"] == "NOT_VERIFIED"
+    assert holdout["comparison_reason"] == "INCONSISTENT_BACKTEST_INPUTS"
+    assert holdout["ma200_minus_buy_hold_value"] is holdout["buy_hold_comparison"] is None
 
 
 def test_partial_buy_hold_keeps_cash_and_risk_metrics_in_one_ledger():

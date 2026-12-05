@@ -715,6 +715,7 @@ def run_backtest(symbol: str, strategy_key: str, start: str = "2024-04-01", end:
         "cost_sensitivity": cost_sensitivity,
         "run_card": {"engine_version": "V1.2-ledger-6", "code_commit": _git_commit(), "data_hash": metadata["data_hash"],
                      "evaluation_data_hash": _hash_frame(df),
+                     "execution_window_hash": _hash_frame(df.loc[start:end]),
                      "first_simulated_bar": ledger.get("equity", [{}])[0].get("date"),
                      "last_simulated_bar": ledger.get("equity", [{}])[-1].get("date"),
                      "start": start, "end": end, "amount": cash, "model": model,
@@ -746,6 +747,33 @@ def run_matrix(symbols: list[str], strategies: list[str], out_root: Path | None 
     return payload
 
 
+def usable_backtest(result):
+    return result.get("metrics") is not None and result["ledger"]["status"] == "PASS"
+
+
+def matching_backtest_inputs(strategy, benchmark):
+    fields = ("execution_window_hash", "cash_distributions", "costs",
+              "first_simulated_bar", "last_simulated_bar")
+    return (
+        (strategy["symbol"], strategy["market"]) == (benchmark["symbol"], benchmark["market"])
+        and strategy["ledger"]["cash_flows"][:-1] == benchmark["ledger"]["cash_flows"][:-1]
+        and all(strategy["run_card"][key] == benchmark["run_card"][key] for key in fields)
+    )
+
+
+def benchmark_differences(strategy, benchmark):
+    left, right = strategy["metrics"], benchmark["metrics"]
+    keys = {
+        "final_value_difference": "final_value",
+        "twr_difference": "time_weighted_return",
+        "max_drawdown_difference": "max_drawdown",
+        "average_exposure_difference": "average_capital_exposure",
+        "annualized_volatility_difference": "annualized_volatility",
+    }
+    return {name: left[key] - right[key] if left[key] is not None and right[key] is not None else None
+            for name, key in keys.items()}
+
+
 def run_ma200_holdout(symbol, start, holdout_start, end, cash, out_root, *, loader=None):
     first, split, last = map(date.fromisoformat, (start, holdout_start, end))
     if not first < split <= last:
@@ -763,17 +791,20 @@ def run_ma200_holdout(symbol, start, holdout_start, end, cash, out_root, *, load
         runs = {strategy: run_backtest(symbol, strategy, str(left), str(right), cash, out / name, loader=loader)
                 for strategy in ("ma200", "buy_hold")}
         ma, passive = runs["ma200"], runs["buy_hold"]
-        comparable = all(run.get("metrics") and not run["ledger"]["blocked"] for run in runs.values())
-        if comparable:
-            comparable = ma["ledger"]["cash_flows"][:-1] == passive["ledger"]["cash_flows"][:-1]
-            comparable = comparable and ma["run_card"]["cash_distributions"] == passive["run_card"]["cash_distributions"]
-        with_distributions = comparable and ma["run_card"]["cash_distributions"] is not None
+        comparison_reason = None
+        if not all(map(usable_backtest, runs.values())):
+            comparison_reason = "UNVERIFIED_BACKTEST_EXECUTION"
+        elif not matching_backtest_inputs(ma, passive):
+            comparison_reason = "INCONSISTENT_BACKTEST_INPUTS"
+        comparison = None if comparison_reason else benchmark_differences(ma, passive)
+        with_distributions = comparison is not None and ma["run_card"]["cash_distributions"] is not None
         windows[name] = {
             "start": str(left), "end": str(right),
-            "state": ("NOT_VERIFIED" if not comparable else
+            "state": ("NOT_VERIFIED" if comparison is None else
                       "COMPARABLE_WITH_DECLARED_DISTRIBUTIONS" if with_distributions else "COMPARABLE_PRICE_MODEL"),
-            "ma200_minus_buy_hold_value": ma["metrics"]["final_value"] - passive["metrics"]["final_value"]
-            if comparable else None,
+            "comparison_reason": comparison_reason,
+            "buy_hold_comparison": comparison,
+            "ma200_minus_buy_hold_value": comparison["final_value_difference"] if comparison else None,
             "strategies": {key: {field: run.get(field) for field in
                                  ("status", "reason", "metrics", "cost_sensitivity", "run_card")}
                            for key, run in runs.items()},
@@ -823,9 +854,6 @@ def run_walk_forward(symbol, start, end, cash, out_root, *, train_bars=252, test
         summary["ledger_path"] = str(path.relative_to(out)) if "ledger" in result else None
         return result, summary
 
-    def usable(result):
-        return result.get("metrics") is not None and result["ledger"]["status"] == "PASS"
-
     windows = []
     for pivot in range(train_bars, len(days) - test_bars + 1, test_bars):
         train_start, train_end, test_start, test_end = (
@@ -836,11 +864,13 @@ def run_walk_forward(symbol, start, end, cash, out_root, *, train_bars=252, test
                   "candidates": {}, "selected_ma_days": None, "status": "NOT_VERIFIED"}
         windows.append(window)
         scores = {}
+        training_runs = []
         for period in candidates:
             result, summary = run(folder / "train" / str(period), train_start, train_end, "ma200",
                                   ma_days=period, evaluate_costs=False)
             window["candidates"][str(period)] = summary
-            if usable(result):
+            if usable_backtest(result):
+                training_runs.append(result)
                 score = result["metrics"]["time_weighted_return"]
                 if math.isfinite(score):
                     scores[period] = score
@@ -848,7 +878,7 @@ def run_walk_forward(symbol, start, end, cash, out_root, *, train_bars=252, test
             window["reason"] = "INCOMPLETE_TRAINING_CANDIDATES"
             continue
         archive = window["candidates"][str(candidates[0])]["run_card"]["cash_distributions"]
-        if any(row["run_card"]["cash_distributions"] != archive for row in window["candidates"].values()):
+        if any(not matching_backtest_inputs(result, training_runs[0]) for result in training_runs):
             window["reason"] = "INCONSISTENT_TRAINING_INPUTS"
             continue
         selected = min(scores, key=lambda period: (-scores[period], period))
@@ -865,11 +895,11 @@ def run_walk_forward(symbol, start, end, cash, out_root, *, train_bars=252, test
         outcomes["exposure_benchmark"] = result
         window["test"]["strategies"]["exposure_benchmark"] = summary
         benchmark = outcomes["buy_hold"]
-        if not all(usable(result) for result in outcomes.values()):
+        if not all(map(usable_backtest, outcomes.values())):
             window["reason"] = "UNVERIFIED_TEST_EXECUTION"
             continue
         if not all(
-            result["ledger"]["cash_flows"][:-1] == benchmark["ledger"]["cash_flows"][:-1]
+            matching_backtest_inputs(result, benchmark)
             and result["run_card"]["cash_distributions"] == archive
             and result["run_card"]["first_simulated_bar"] == test_start
             and result["run_card"]["last_simulated_bar"] == test_end
@@ -878,19 +908,14 @@ def run_walk_forward(symbol, start, end, cash, out_root, *, train_bars=252, test
             window["reason"] = "INCONSISTENT_TEST_INPUTS"
             continue
         window["status"] = "EVALUATED"
-        window["test"]["selected_minus_buy_hold"] = (
-            outcomes["selected"]["metrics"]["final_value"] - benchmark["metrics"]["final_value"])
-        selected_metrics = outcomes["selected"]["metrics"]
-        exposure_metrics = outcomes["exposure_benchmark"]["metrics"]
-        selected_vol = selected_metrics["annualized_volatility"]
-        exposure_vol = exposure_metrics["annualized_volatility"]
+        comparisons = {role: benchmark_differences(outcomes["selected"], outcomes[role])
+                       for role in ("buy_hold", "fixed_ma200", "exposure_benchmark")}
+        window["test"]["benchmark_comparisons"] = comparisons
+        window["test"]["selected_minus_buy_hold"] = comparisons["buy_hold"]["final_value_difference"]
         window["test"]["exposure_comparison"] = {
             "initial_etf_weight": initial_weight,
-            "twr_difference": selected_metrics["time_weighted_return"] - exposure_metrics["time_weighted_return"],
-            "average_exposure_difference": (selected_metrics["average_capital_exposure"]
-                                            - exposure_metrics["average_capital_exposure"]),
-            "annualized_volatility_difference": (selected_vol - exposure_vol
-                                                  if selected_vol is not None and exposure_vol is not None else None),
+            **{key: comparisons["exposure_benchmark"][key] for key in (
+                "twr_difference", "average_exposure_difference", "annualized_volatility_difference")},
         }
     evaluated = sum(window["status"] == "EVALUATED" for window in windows)
     return {
