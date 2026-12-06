@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import urllib.parse
+import urllib.request
 
 
 LOCAL_REVIEW_KIND = "DECISION_REVIEW"
@@ -74,6 +76,33 @@ def lark_payload(raw):
     return value if isinstance(value, dict) else {}
 
 
+def post_json(url, key, payload):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise NotificationConfigurationError("WEBHOOK_HTTPS_URL_REQUIRED")
+    request = urllib.request.Request(
+        url,
+        data=encode(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "X-Vibe-Notification-Id": key,
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        status = getattr(response, "status", None) or response.getcode()
+        raw = response.read(16_384)
+    if status < 200 or status >= 300:
+        raise RuntimeError(f"webhook HTTP status {status}")
+    try:
+        value = json.loads(raw)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ValueError("WEBHOOK_RECEIPT_INVALID") from exc
+    if not isinstance(value, dict):
+        raise ValueError("WEBHOOK_RECEIPT_INVALID")
+    return value
+
+
 def send(channel, key, body):
     if channel == "macos":
         # Pass text as argv, with no script interpolation.
@@ -86,6 +115,29 @@ def send(channel, key, body):
             raise NotificationConfigurationError("LARK_RECIPIENT_NOT_CONFIGURED")
         command = ["lark-cli", "im", "+messages-send", "--as", "bot", "--user-id",
                    recipient, "--text", body, "--idempotency-key", key]
+    elif channel == "lark-webhook":
+        url = os.environ.get("VIBE_LARK_WEBHOOK_URL")
+        if not url:
+            raise NotificationConfigurationError("LARK_WEBHOOK_NOT_CONFIGURED")
+        output = post_json(url, key, {"msg_type": "text", "content": {"text": body}})
+        if output.get("code") != 0:
+            raise RuntimeError("LARK_WEBHOOK_REJECTED")
+        return {"status": "API_ACCEPTED", "channel": channel, "code": output["code"]}
+    elif channel == "telegram":
+        token = os.environ.get("VIBE_TELEGRAM_BOT_TOKEN")
+        chat_id = os.environ.get("VIBE_TELEGRAM_CHAT_ID")
+        if not token:
+            raise NotificationConfigurationError("TELEGRAM_BOT_NOT_CONFIGURED")
+        if not chat_id:
+            raise NotificationConfigurationError("TELEGRAM_CHAT_NOT_CONFIGURED")
+        url = "https://api.telegram.org/bot" + urllib.parse.quote(token, safe=":") + "/sendMessage"
+        output = post_json(url, key, {"chat_id": chat_id, "text": body,
+                                      "disable_web_page_preview": True})
+        result = output.get("result")
+        message_id = result.get("message_id") if isinstance(result, dict) else None
+        if output.get("ok") is not True or not isinstance(message_id, int):
+            raise RuntimeError("TELEGRAM_API_REJECTED")
+        return {"status": "API_ACCEPTED", "channel": channel, "message_id": message_id}
     else:
         raise ValueError("notification channel is disabled")
     try:
@@ -114,7 +166,7 @@ def drain(db, sender, now=None, shadow=True, *, test_id=None, allow_test=True):
         now = now.astimezone(timezone.utc)
     stamp = now.isoformat()
     # Keep delivery serialized with respect to another worker/test process.
-    # Lark's request id also covers ambiguous remote success or a process crash.
+    # The CLI Lark channel carries the same request id across retries.
     db.execute("BEGIN IMMEDIATE")
     try:
         rows = db.execute("""SELECT id,body,kind,expires_at,tries FROM outbox

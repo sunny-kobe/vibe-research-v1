@@ -642,7 +642,8 @@ def main():
     parser.add_argument("--accounts-snapshot", default=os.getenv("VIBE_ACCOUNTS_SNAPSHOT"))
     parser.add_argument("--announcement-symbol", action="append")
     parser.add_argument("--decision-archive", type=Path, default=os.getenv("VIBE_DECISION_ARCHIVE"))
-    parser.add_argument("--channel", choices=["off", "lark", "macos"], default=os.getenv("VIBE_NOTIFY_CHANNEL", "off"))
+    parser.add_argument("--channel", choices=["off", "lark", "lark-webhook", "telegram", "macos"],
+                        default=os.getenv("VIBE_NOTIFY_CHANNEL", "off"))
     parser.add_argument("--strict", action="store_true", help="health exits nonzero unless health_status is PASS")
     args = parser.parse_args()
     cfg = load_config(args.config)
@@ -677,9 +678,9 @@ def main():
                 state, receipt, next_at = db.execute(
                     "SELECT state,receipt,next_at FROM outbox WHERE id=?", (key,)
                 ).fetchone()
-                if state != "PENDING" or args.channel != "lark":
+                if state != "PENDING" or args.channel not in {"lark", "lark-webhook", "telegram"}:
                     break
-                # Keep the same remote idempotency key after an ambiguous response.
+                # Keep the same notification key while retrying an ambiguous response.
                 delay = datetime.fromisoformat(next_at) - datetime.now(timezone.utc)
                 sleep(max(0, delay.total_seconds()))
         print(encode({"test_id": key[:8], "state": state, "receipt": json.loads(receipt) if receipt else None}))
@@ -687,8 +688,8 @@ def main():
             raise SystemExit(1)
         return
 
-    if cfg["mode"] == "enabled" and args.channel != "lark":
-        parser.error("enabled mode requires a configured idempotent Lark channel")
+    if cfg["mode"] == "enabled" and args.channel not in {"lark", "lark-webhook", "telegram"}:
+        parser.error("enabled mode requires a configured remote notification channel")
     monitor = Monitor(cfg, args.db, args.ledger, args.report, args.holdings_view, args.accounts_snapshot,
                       args.decision_archive, announcement_symbols=announcement_symbols)
     stopped = Event()

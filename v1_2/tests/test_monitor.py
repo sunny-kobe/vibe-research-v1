@@ -444,6 +444,88 @@ def test_malformed_lark_receipt_is_a_logged_retry(tmp_path, monkeypatch):
         assert (state, tries, json.loads(receipt)) == ("PENDING", 1, {"error": "LARK_RECEIPT_INVALID"})
 
 
+def test_lark_webhook_posts_text_and_records_provider_receipt(monkeypatch):
+    requests = []
+
+    class Response:
+        status = 200
+
+        def read(self, *_):
+            return b'{"code":0,"msg":"success"}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    def urlopen(request, timeout):
+        requests.append((request, timeout))
+        return Response()
+
+    monkeypatch.setenv("VIBE_LARK_WEBHOOK_URL", "https://example.test/lark-hook")
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+
+    receipt = send("lark-webhook", "notification-1", "[TEST] webhook")
+
+    assert receipt == {"status": "API_ACCEPTED", "channel": "lark-webhook", "code": 0}
+    request, timeout = requests[0]
+    assert timeout == 10
+    assert request.full_url == "https://example.test/lark-hook"
+    assert request.get_header("Content-type") == "application/json; charset=utf-8"
+    assert request.get_header("X-vibe-notification-id") == "notification-1"
+    assert json.loads(request.data) == {
+        "msg_type": "text", "content": {"text": "[TEST] webhook"}
+    }
+
+
+def test_telegram_posts_text_and_records_message_id(monkeypatch):
+    requests = []
+
+    class Response:
+        status = 200
+
+        def read(self, *_):
+            return b'{"ok":true,"result":{"message_id":42}}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    def urlopen(request, timeout):
+        requests.append((request, timeout))
+        return Response()
+
+    monkeypatch.setenv("VIBE_TELEGRAM_BOT_TOKEN", "123:fixture")
+    monkeypatch.setenv("VIBE_TELEGRAM_CHAT_ID", "987654")
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+
+    receipt = send("telegram", "notification-2", "[TEST] telegram")
+
+    assert receipt == {"status": "API_ACCEPTED", "channel": "telegram", "message_id": 42}
+    request, timeout = requests[0]
+    assert timeout == 10
+    assert request.full_url == "https://api.telegram.org/bot123:fixture/sendMessage"
+    assert json.loads(request.data) == {
+        "chat_id": "987654", "text": "[TEST] telegram", "disable_web_page_preview": True
+    }
+
+
+def test_webhook_configuration_errors_do_not_expose_secrets(monkeypatch):
+    monkeypatch.setenv("VIBE_LARK_WEBHOOK_URL", "https://example.test/lark-hook")
+    monkeypatch.delenv("VIBE_TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("VIBE_TELEGRAM_CHAT_ID", raising=False)
+
+    with pytest.raises(ValueError, match="TELEGRAM_BOT_NOT_CONFIGURED"):
+        send("telegram", "notification-3", "body")
+
+    monkeypatch.setenv("VIBE_LARK_WEBHOOK_URL", "http://example.test/lark-hook")
+    with pytest.raises(ValueError, match="WEBHOOK_HTTPS_URL_REQUIRED"):
+        send("lark-webhook", "notification-4", "body")
+
+
 def test_event_survives_restart_until_invalidated(tmp_path):
     cfg = load_config()
     monitor = Monitor(cfg, tmp_path / "monitor.db", tmp_path / "private.json", tmp_path / "report.json")

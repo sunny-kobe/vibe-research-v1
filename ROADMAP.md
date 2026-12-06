@@ -20,7 +20,7 @@
 | --- | --- | --- |
 | 本机可复现安装、启动和测试 | PASS | 新增 `scripts/bootstrap` 与 `scripts/vibe`。本机 Python 3.12 环境安装锁定依赖后，核心回归为 137 passed、4 skipped。上游集成定向回归为 20 passed。原系统 `python3` 无 pytest 的问题已由项目入口绕开。 |
 | 账户、现金和真实资本配置 | BLOCKED | 合成账户合同、逐账户重放和资金闸门已验证。真实券商/银行账单、账户范围和用户确认台账尚未接入，不能判断实际可用额度。 |
-| Lark 自动通知链路 | BLOCKED | 已登录 Lark 自聊“Lan（岚）”中实际显示一条 `[TEST]` 消息，证明客户端发送和会话写入。项目 `lark-cli` 因当前自动化环境无法读取 macOS Keychain，SQLite outbox 的 API 回执和手机推送仍未验证。 |
+| 远程通知链路 | PARTIAL | 持久化 outbox 已支持飞书自定义机器人 Webhook 和 Telegram Bot API 两个显式通道，均有本地模拟请求、回执校验、重试和配置错误回归。真实地址、密钥、服务端回执和手机送达仍未验收。原有 `lark-cli` 私聊通道继续保留。 |
 | 520500 港股特殊证据 | NOT_VERIFIED | HSIDI 和 HKD/CNY 适配器已有真实响应边界，仍缺同一时段的成分参与度与 IOPV。策略保持 `UNKNOWN`。 |
 | 正式 V3.5 全量复刻与 S2–S4 | NOT_VERIFIED | V3.5 公开规则和工程参数已分离记录，S1-A/B 与收盘候选诊断可运行。长期双轨、退出重入、阶段升级和完整资金参与证据尚未逐条通过。 |
 | 多交易日盘中运行、监察和恢复 | PARTIAL | 已验证单次盘中窗口、午休边界、macOS 故障恢复及 Ubuntu CI 的 systemd 用户服务启停、重启和 SQLite 恢复。开市多日连续运行、目标主机迁移和可逆升级仍缺证据。 |
@@ -115,6 +115,12 @@
 
 - Lark TEST 遇到超时或无效回执后，按发送队列退避，并沿用原消息键重试。缺收件人、CLI 缺失或钥匙串未初始化时，本次 TEST 保存脱敏失败原因并结束。策略事件仍按有效期和原退避规则重试。
 - 已在当前会话复验 Lark CLI 1.0.67 的只读认证，返回 `keychain not initialized`。项目运行环境的受控收件人也未配置。隔离 SQLite 实测保存一次 `LARK_RECIPIENT_NOT_CONFIGURED`，同键重试和无效回执使用合成回归验证。M10 的 Lark API 受理和手机送达继续保留为待验收项。
+
+### 2026-12-06 Webhook 远程通知通道
+
+- 复用现有 SQLite outbox 增加 `lark-webhook` 和 `telegram` 两个通道。飞书发送纯文本 JSON，Telegram 调用 `sendMessage`，请求统一使用 10 秒超时、HTTPS 地址和脱敏错误码。
+- 两个通道均保留原消息键的本地去重、退避重试、投递尝试和服务端回执。HTTP 非成功状态、非法 JSON、飞书非零返回码、Telegram 非成功回执都会进入现有失败路径。
+- 新增通道协议、回执、缺少配置和请求头回归。当前只完成代码和模拟验收，未读取真实 Webhook、Bot Token 或 Chat ID，手机显示继续为 `NOT_VERIFIED`。
 
 ### 2026-12-05 核验 520500 申赎清单
 

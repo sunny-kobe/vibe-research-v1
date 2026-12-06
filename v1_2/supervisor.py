@@ -121,7 +121,8 @@ def main(argv=None):
     parser.add_argument("--holdings-view", default=os.getenv("VIBE_HOLDINGS_VIEW"))
     parser.add_argument("--accounts-snapshot", default=os.getenv("VIBE_ACCOUNTS_SNAPSHOT"))
     parser.add_argument("--decision-archive", default=os.getenv("VIBE_DECISION_ARCHIVE"))
-    parser.add_argument("--channel", choices=["off", "lark", "macos"], default=os.getenv("VIBE_NOTIFY_CHANNEL", "off"))
+    parser.add_argument("--channel", choices=["off", "lark", "lark-webhook", "telegram", "macos"],
+                        default=os.getenv("VIBE_NOTIFY_CHANNEL", "off"))
     parser.add_argument("--poll-seconds", type=float, default=5)
     parser.add_argument("--startup-grace-seconds", type=float, default=30)
     parser.add_argument("--health-max-age-seconds", type=float, default=180)

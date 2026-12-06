@@ -289,6 +289,23 @@ Worker 每轮最多查询一个到期标的，各标的独立保存每小时查�
 - `VIBE_STOCK_API_BIN` 可指定本地 stock-api 2.7.5。其核验过的行情响应缺少完整时间戳和盘口，只记录补充证据。
 - `python -m v1_2.monitor notify-test --channel macos --db work/v1_2/notify-test.db` 提交一条系统测试通知。使用已配置的飞书 bot 时，将 `VIBE_LARK_USER_ID` 设为自己的受控收件人，再指定 `--channel lark`。Mac 或飞书提交回执与手机实际送达分别验收。Lark TEST 遇到超时等临时错误，会按发送队列的退避间隔使用同一消息键继续尝试，最多五次。未配置收件人、CLI 缺失或钥匙串未初始化时记录对应原因并结束该次测试。
 
+远程通知默认关闭。可以把同一 outbox 接到飞书自定义机器人 Webhook 或 Telegram Bot API。密钥和地址只通过环境变量提供，不写入仓库、SQLite 回执或日志。
+
+```sh
+# 飞书群机器人 Webhook
+export VIBE_NOTIFY_CHANNEL=lark-webhook
+export VIBE_LARK_WEBHOOK_URL='https://open.feishu.cn/open-apis/bot/v2/hook/REDACTED'
+./scripts/vibe monitor notify-test --channel lark-webhook --db work/v1_2/notify-test.db
+
+# Telegram Bot API
+export VIBE_NOTIFY_CHANNEL=telegram
+export VIBE_TELEGRAM_BOT_TOKEN='BOT_TOKEN'
+export VIBE_TELEGRAM_CHAT_ID='CHAT_ID'
+./scripts/vibe monitor notify-test --channel telegram --db work/v1_2/notify-test.db
+```
+
+测试命令会把 `[TEST]` 消息放入隔离 SQLite，记录 HTTP/API 回执，并沿用现有退避重试。`ACCEPTED` 只表示服务端接受请求，手机或客户端实际显示仍需人工回读。监控进入 `enabled` 模式时，`lark-webhook` 和 `telegram` 可以作为远程通知通道使用。未设置变量时，测试会写入脱敏配置错误并结束，不会发送请求。
+
 后台在 A 股与港股共同开市时采集恒生创新药指数成分报价。使用前一港股交易日的官方披露成分和昨收，校验全体报价的证券、HKD、昨收和源时间，再比较相邻 5 分钟窗口的上涨家数。Dashboard 标注成分报告日期，缺项时显示待核验。Dashboard 另显示东方财富的 520500 参考净值观察，含整条行情的更新时间和过期状态。策略所需的参考净值时点仍需单独核验。
 
 后台在港股常规收盘后至少 15 分钟核验恒生创新药指数收盘参与度。指数公司成分报告和腾讯收盘快照逐只一致时，Dashboard 显示带日期的上涨、下跌和平盘数量。报告保留原始 PDF 指纹和报价时间范围。待核验结果每隔至少 10 分钟重试，完整记录在相同交易日内复用。 完成同日收盘核验后，520500 的 S2、S3 诊断会比较同一指数成分名单的连续两个港股收盘。只有上涨家数增加且多于下跌家数，才满足收盘参与度条件。收盘诊断独立于盘中策略；盘中参与度与 IOPV 仍需相应时段的证据。
