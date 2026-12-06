@@ -1,0 +1,317 @@
+{
+  "version": 1,
+  "symbol": "VOO",
+  "currency": "USD",
+  "evidence": {
+    "issuer_fund_number": "0968",
+    "issuer_cusip": "922908363",
+    "issuer_distribution_type": "Income",
+    "issuer_api": {
+      "url": "https://advisors.vanguard.com/investments/products/api/funds/0968/pricing/distributions?hasDistributionYield=false",
+      "file": "vanguard-0968-distributions.json",
+      "sha256": "efab23ef703371be7026f7aaaffdf3f2c57437fee12b938ce3b918182be85ed3",
+      "captured_on": "2026-12-06"
+    },
+    "issuer_csv_export": {
+      "url": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf",
+      "file": "vanguard-0968-distributions.csv",
+      "sha256": "6c82e8711db12bd126ba645521e02689f1ec4e857602ce26f15edadb00ba64d4",
+      "captured_on": "2026-12-06"
+    },
+    "yahoo_events": {
+      "url": "https://query2.finance.yahoo.com/v8/finance/chart/VOO?interval=1d&range=5y&events=div%2Csplits%2CcapitalGains",
+      "file": "yahoo-voo-events.json",
+      "sha256": "e8fbd4662b93b63bd524a84c10ed77278a1e23559d02b98bd080e3f46f1eae0f",
+      "captured_on": "2026-12-05"
+    },
+    "cross_checked_ex_dates": {
+      "start": "2022-10-09",
+      "end": "2026-11-30",
+      "count": 16,
+      "amount_precision_usd": "0.001",
+      "rounding": "ROUND_HALF_UP"
+    }
+  },
+  "events": [
+    {
+      "ex_date": "2016-12-22",
+      "record_date": "2016-12-27",
+      "pay_date": "2016-12-29",
+      "cash_per_share": "1.296000",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2017-03-22",
+      "record_date": "2017-03-24",
+      "pay_date": "2017-03-28",
+      "cash_per_share": "0.998000",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2017-06-23",
+      "record_date": "2017-06-27",
+      "pay_date": "2017-06-29",
+      "cash_per_share": "1.010000",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2017-09-20",
+      "record_date": "2017-09-21",
+      "pay_date": "2017-09-25",
+      "cash_per_share": "1.176000",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2017-12-26",
+      "record_date": "2017-12-27",
+      "pay_date": "2017-12-29",
+      "cash_per_share": "1.183900",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2018-03-26",
+      "record_date": "2018-03-27",
+      "pay_date": "2018-03-29",
+      "cash_per_share": "1.083700",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2018-06-28",
+      "record_date": "2018-06-29",
+      "pay_date": "2018-07-03",
+      "cash_per_share": "1.157300",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2018-09-26",
+      "record_date": "2018-09-27",
+      "pay_date": "2018-10-01",
+      "cash_per_share": "1.206700",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2018-12-17",
+      "record_date": "2018-12-18",
+      "pay_date": "2018-12-20",
+      "cash_per_share": "1.289000",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2019-03-21",
+      "record_date": "2019-03-22",
+      "pay_date": "2019-03-26",
+      "cash_per_share": "1.455100",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2019-06-27",
+      "record_date": "2019-06-28",
+      "pay_date": "2019-07-02",
+      "cash_per_share": "1.385900",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2019-09-26",
+      "record_date": "2019-09-27",
+      "pay_date": "2019-10-01",
+      "cash_per_share": "1.301400",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2019-12-23",
+      "record_date": "2019-12-24",
+      "pay_date": "2019-12-27",
+      "cash_per_share": "1.428500",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2020-03-10",
+      "record_date": "2020-03-11",
+      "pay_date": "2020-03-13",
+      "cash_per_share": "1.178000",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2020-06-29",
+      "record_date": "2020-06-30",
+      "pay_date": "2020-07-02",
+      "cash_per_share": "1.433300",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2020-09-29",
+      "record_date": "2020-09-30",
+      "pay_date": "2020-10-02",
+      "cash_per_share": "1.308500",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2020-12-22",
+      "record_date": "2020-12-23",
+      "pay_date": "2020-12-28",
+      "cash_per_share": "1.382900",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2021-03-26",
+      "record_date": "2021-03-29",
+      "pay_date": "2021-03-31",
+      "cash_per_share": "1.262500",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2021-06-29",
+      "record_date": "2021-06-30",
+      "pay_date": "2021-07-02",
+      "cash_per_share": "1.332900",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2021-09-29",
+      "record_date": "2021-09-30",
+      "pay_date": "2021-10-04",
+      "cash_per_share": "1.308400",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2021-12-21",
+      "record_date": "2021-12-22",
+      "pay_date": "2021-12-27",
+      "cash_per_share": "1.532900",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2022-03-24",
+      "record_date": "2022-03-25",
+      "pay_date": "2022-03-29",
+      "cash_per_share": "1.373700",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2022-06-29",
+      "record_date": "2022-06-30",
+      "pay_date": "2022-07-05",
+      "cash_per_share": "1.432100",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2022-09-28",
+      "record_date": "2022-09-29",
+      "pay_date": "2022-10-03",
+      "cash_per_share": "1.469200",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2022-12-20",
+      "record_date": "2022-12-21",
+      "pay_date": "2022-12-23",
+      "cash_per_share": "1.671700",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2023-03-24",
+      "record_date": "2023-03-27",
+      "pay_date": "2023-03-29",
+      "cash_per_share": "1.487400",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2023-06-29",
+      "record_date": "2023-06-30",
+      "pay_date": "2023-07-05",
+      "cash_per_share": "1.576200",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2023-09-28",
+      "record_date": "2023-09-29",
+      "pay_date": "2023-10-03",
+      "cash_per_share": "1.492500",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2023-12-20",
+      "record_date": "2023-12-21",
+      "pay_date": "2023-12-26",
+      "cash_per_share": "1.801100",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2024-03-22",
+      "record_date": "2024-03-25",
+      "pay_date": "2024-03-27",
+      "cash_per_share": "1.542900",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2024-06-28",
+      "record_date": "2024-06-28",
+      "pay_date": "2024-07-02",
+      "cash_per_share": "1.783500",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2024-09-27",
+      "record_date": "2024-09-27",
+      "pay_date": "2024-10-01",
+      "cash_per_share": "1.638600",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2024-12-23",
+      "record_date": "2024-12-23",
+      "pay_date": "2024-12-26",
+      "cash_per_share": "1.738500",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2025-03-27",
+      "record_date": "2025-03-27",
+      "pay_date": "2025-03-31",
+      "cash_per_share": "1.812100",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2025-06-30",
+      "record_date": "2025-06-30",
+      "pay_date": "2025-07-02",
+      "cash_per_share": "1.744700",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2025-09-29",
+      "record_date": "2025-09-29",
+      "pay_date": "2025-10-01",
+      "cash_per_share": "1.740000",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2025-12-22",
+      "record_date": "2025-12-22",
+      "pay_date": "2025-12-24",
+      "cash_per_share": "1.771000",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2026-03-27",
+      "record_date": "2026-03-27",
+      "pay_date": "2026-03-31",
+      "cash_per_share": "1.872400",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2026-06-26",
+      "record_date": "2026-06-26",
+      "pay_date": "2026-06-30",
+      "cash_per_share": "1.962200",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    },
+    {
+      "ex_date": "2026-09-28",
+      "record_date": "2026-09-28",
+      "pay_date": "2026-09-30",
+      "cash_per_share": "1.822600",
+      "source": "https://advisors.vanguard.com/investments/products/voo/vanguard-sp-500-etf"
+    }
+  ]
+}

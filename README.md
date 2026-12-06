@@ -233,6 +233,20 @@ export VIBE_COST_SENSITIVITY=.local/backtest-cost-scenarios.json
 
 报告保存档案指纹、分派币种和实际到账记录。美国 MA200 在已声明的除息日，用前一交易日收盘价除以扣除每份分派后的参考价，累计调整当日及后续的信号价格。信号仍在下一交易日开盘执行，成交和持仓估值各用原始开盘价和收盘价。运行卡记录 `signal_price_basis`，MA200 日账本记录 `signal_close`。档案覆盖范围应包括预热区间，适用口径为所附现金分派。
 
+[VOO 分派档案](v1_2/examples/voo-cash-distributions.json)收录 Vanguard 十年窗口返回的 40 笔收益分派，除息日为 2016-12-22 至 2026-09-28。档案保存来源及原始证据的 SHA-256。固定分段可按以下命令复跑，命令新建独立目录保存输入与输出。
+
+```sh
+mkdir -p work
+voo_run=$(mktemp -d "$PWD/work/voo-replay.XXXXXX")
+mkdir "$voo_run/actions"
+cp v1_2/examples/voo-cash-distributions.json "$voo_run/actions/VOO.json"
+VIBE_CASH_DISTRIBUTIONS="$voo_run/actions" ./scripts/vibe v1_1.etf_backtest VOO \
+  --start 2024-01-02 --holdout-start 2025-01-02 --end 2026-11-30 \
+  --output "$voo_run/holdout"
+```
+
+复核范围和实际结果见 [V1.2 验收](outputs/Vibe-Research-V1.2-验收.md#2026-12-06-voo-现金分派与-ma200-复跑)。新窗口若超出已核验期间，应先补查分派。
+
 分派再投资、预扣税和拆合股另待核验。`prefunded` 模型在第 1 根交易日一次性外部注资，再按预先确定的第 1、21、41、61、81、101 根交易日分六批部署，未使用现金留在账本中。
 
 ## 监控数据库备份与恢复
